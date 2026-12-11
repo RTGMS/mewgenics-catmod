@@ -1,0 +1,73 @@
+# CatMod 五房猫舍
+
+面向已经解锁五间房的 Mewgenics 存档。家具模式按 **F8**，按五房用途从已有库存和各房已有家具算布局。退出家具模式并正常保存后，点击猫舍的 **自动整理猫舍**，按族谱和基础属性分猫并清便。完成后由玩家点游戏的「过夜」。战斗推荐沿用 AutoCattery 的「次日战斗猫推荐」按钮，可从推荐结果打开猫详情。
+
+## 安装（可交给 AI 执行）
+
+`CatMod-Windows-x64-beta.zip` 是成品包，已包含修改版 `AutoCattery`、`AutoFurniture` 及配套界面文件。额外依赖是 **Mewjector API 3+** 和 **Mewtator**。适用游戏版本为 **Windows x64 的 Mewgenics 1.1.21239（Steam build 25143593）**。游戏安装和 Mod 目录以这台机器的实际设置为准。
+
+### 1. 确认游戏版本和目录
+
+1. 完全退出 Mewgenics。通过 Steam 库的「管理 → 浏览本地文件」找到 `Mewgenics.exe`，把它所在的目录记为 `<游戏目录>`。
+2. 可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 -LiteralPath '<游戏目录>\Mewgenics.exe'` 核对版本，调用前替换占位路径。支持的 SHA-256 是 `4127cd6a792ae528bca6f65a8873dd61789591937d87656c2b586a5e30eb77ea`。如果校验不同，记录实际游戏版本和 Steam 分支，先解决兼容性再安装。
+3. 确认 Mewjector 的 `version.dll` 与 `Mewgenics.exe` 同级。若缺少前置，从其正式发行渠道安装。打开 Mewtator，确认它指向同一个游戏目录，并记下它当前使用的 **Mod 存放目录**，下文写作 `<Mewtator Mod 目录>`。 [Mewjector 安装说明](https://github.com/githubuser508/mewjector#quick-start) · [Mewtator DLL 支持说明](https://github.com/dancomstock/mewtator#dll-mod-support)
+
+### 2. 解压并复制文件
+
+先把 ZIP 解压到临时目录。这个 ZIP 有两套目标路径，按表复制各项。更新前备份要替换的同名文件，并保留已有的 `user_config.json` 和 `protection.json`。
+
+| ZIP 内的来源 | 实际安装位置 |
+|---|---|
+| `Mewjector/mods/AutoCattery.dll` | `<游戏目录>\mods\AutoCattery.dll` |
+| `Mewjector/mods/AutoCattery/` 的内容 | `<游戏目录>\mods\AutoCattery\`，合并 `config` 与 `localization` |
+| `Mewtator/mods/AutoCattery/` | `<Mewtator Mod 目录>\AutoCattery\`，应直接包含 `description.json` 和 `swfs` |
+| `Mewtator/mods/AutoFurniture/` | `<Mewtator Mod 目录>\AutoFurniture\`，应直接包含 `AutoFurniture.dll`、`description.json` 和 `swfs` |
+
+检查 Mewjector 扫描位置及 Mewtator 启用的目录。旧同名 DLL 如果位于另一加载位置，先移到扫描范围外的备份目录。特别是 `<游戏目录>\mods\AutoFurniture.dll` 里的旧版可能会比 Mewtator 目录里新版更早被载入。安装后的两个组件仍以 `AutoCattery` 和 `AutoFurniture` 为目录名，CatMod ZIP 已经提供这两个组件。
+
+### 3. 从 Mewtator 启用并验证
+
+1. 在 Mewtator 刷新 Mod 列表，启用 `AutoCattery` 和 `AutoFurniture`。到 **设置 → 启动选项**开启 **DLL Mod Support**，从 Mewtator 启动游戏。
+2. 打开 `<游戏目录>\mod_logs\chainloader.log`，核对 `AutoCattery.dll` 来自游戏的 `mods`，`AutoFurniture.dll` 来自 Mewtator 的 `AutoFurniture` 目录。若没有该日志，先检查 `version.dll` 的位置和 Mewtator 启动方式。若有 `Inactive`，按后面的具体原因核对游戏版本、界面文件和是否加载了旧 DLL。
+3. 在普通猫舍按 **F10**，检查 AutoCattery 面板。进入家具模式后，检查房间是否出现魔杖图标。要进一步实测，使用备份的五房存档，按 **F8** 测试家具整理，再退出家具模式、正常保存，测试 **「自动整理猫舍」** 是否搬猫并清便。安装验证可以停在这里，由玩家决定是否过夜。
+
+若按钮可见但只生成预览，旧的用户配置可能覆盖安装包默认值。想恢复单击执行时，在 F10 关闭「只读模式」并开启「单击执行模式」，同时确认 `<游戏目录>\mods\AutoCattery\config\user_config.json` 里的 `general.safe_mode` 为 `false`。给 AI 的安装结果应包括实际安装路径、两个 DLL 的日志结果，以及游戏内入口是否验证过。
+
+## 房间和培育规则
+
+| 用途 | 房间 | 家具目标 |
+|---|---|---|
+| B 核心种猫 | 阁楼 | 刺激至少 32，舒适和健康为正 |
+| A 洗血改良 | 二楼大房 | 刺激至少 25，舒适和健康为正 |
+| C 展示／待战 | 一楼大房 | 禁育、健康为正，优先补全屋吸引至 75 |
+| D 野猫预筛 | 一楼小房 | 保持舒适健康，安排两个无关始祖。全屋吸引达到 75 时，培养计划跳过该房 |
+| E 变异 | 二楼小房 | 禁育，尽量提高变异，兼顾舒适和健康 |
+
+- 使用报告的自然培育路线，默认关闭「后代遗传全七辅助」。种子期用 A、B 两房挑互补配对。B 房形成稳定组合后，优先安排已知后代 COI 不超过 0.20 的双全七配对。
+- A 房先让全七猫和无关新种源配对，再从族谱识别半血后代，和另一侧全七种猫配对。第二步须有原配对和当前配对的已知 COI，且预计 COI 至少减半。若它已经能组成合格的双全七核心对，直接进入 B 房。共用种猫时优先做洗血第二步。
+- 过渡阶段 A 房允许报告中用于种子积累的较高 COI，最高 0.4375。猫的近交、技能继承和出生仍由游戏模拟。缺少亲缘记录的组合不会被当作无关。
+- 保留玩家设置的猫保护和固定房间。五房版关闭上游自动超额淘汰。战斗猫仍由原有评分系统推荐，玩家自行决定出征队伍。
+- 分房读取已保存、能匹配当前猫舍的猫和族谱。先把要引入的新野猫领进屋并正常保存，才能进入候选池。史料里没有记录的祖先或配对不会由此补齐。
+
+## 使用
+
+1. 进五房存档，点左上角的锤子和扳手进入家具布置模式，关闭已打开的单间家具面板，再按 **F8**。整理期间可以按 **Esc** 取消。
+2. 待战房和变异房各需要一份可用的禁育效果，例如贞洁雕像。家具来自当前房和闲置库存，遵循 Auto Furniture 的固定家具规则。每间单独验证和提交，缺关键家具或中途失败会停在当前房，已验证完成的房间保留。刺激、吸引和健康数值按库存尽量达到。
+3. 退出家具模式，正常保存一次。点 **自动整理猫舍**，等搬猫和清便完成，再点游戏的「过夜」。以后家具没有变化时，直接点猫舍按钮即可。
+4. 想挑出征队时点 AutoCattery 的 **次日战斗猫推荐**。已有 AutoCattery 用户配置会覆盖新的默认值。需要单击执行时，F10 的「只读模式」关、「单击执行模式」开，`user_config.json` 中的 `general.safe_mode` 为 `false`。
+
+## 从源码构建
+
+随工作区提供的 Windows x64 ZIP 是交叉编译测试包。已验证二进制和界面资源，并离线验证了 F8 五房执行、缺少禁育家具时停止，以及单击整理分批执行。首次进游戏请用备份存档验证摆放、搬猫、清便和推荐入口。
+
+自行构建需要 Python 3.12+、Visual Studio 2022 的桌面 C++ 工具、CMake 3.25+、Zig 0.15.2，以及上述游戏版本的 `Mewgenics.exe`。
+
+```powershell
+python tools/build_windows.py --game "D:\Steam\steamapps\common\Mewgenics\Mewgenics.exe" --zig "D:\zig\zig.exe"
+```
+
+命令校验游戏和上游源码包，构建 `dist/CatMod-Windows-x64-beta.zip`。构建器只读游戏执行文件，在临时源码副本内编译。生成的 ZIP 按上面的安装步骤使用。
+
+若已有上游源码，可先运行 `python tools/prepare_sources.py --cattery-source <AutoCattery目录> --furniture-source <mewgenics-mods目录> --output .build/prepared`，再给构建命令加 `--prepared .build/prepared`。AutoCattery 使用 v0.5.35 完整正式版源码包，家具源码固定在 `5b28c8d14e71e340f0e6d705e09a1918fc470f2d`。
+
+代码复用 [AutoCattery v0.5.35](https://github.com/yun-666-666/Mewgenics-AutoCattery/releases/tag/v0.5.35) 的只读快照、战斗评分、猫舍按钮、搬猫及清便适配器，以及 [Auto Furniture v0.2.3](https://github.com/anitosq/mewgenics-mods/tree/5b28c8d14e71e340f0e6d705e09a1918fc470f2d/mods/auto-furniture) 的家具几何求解和原生摆放事务。安装包包含上游的许可说明。
