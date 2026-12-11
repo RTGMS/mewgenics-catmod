@@ -2,8 +2,7 @@ name: Windows 安装包
 
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags: ['**']
 
 permissions:
   contents: read

@@ -6,7 +6,7 @@
 
 `CatMod-Windows-x64-beta.zip` 是成品包，已包含修改版 `AutoCattery`、`AutoFurniture` 及配套界面文件。额外依赖是 **Mewjector API 3+** 和 **Mewtator**。适用游戏版本为 **Windows x64 的 Mewgenics 1.1.21239（Steam build 25143593）**。游戏安装和 Mod 目录以这台机器的实际设置为准。
 
-在 GitHub 的 **Actions → Windows 安装包** 打开 `main` 上最近一次成功运行，在 **Artifacts** 下载 `CatMod-Windows-x64-beta.zip`。推送到 `main` 会自动打包。也可以用 **Run workflow** 手动触发。 [GitHub Actions 打包页](https://github.com/RTGMS/mewgenics-catmod/actions/workflows/build-windows.yml)
+推送 Git tag 后，GitHub 会为该 tag 对应的提交打包。在 **Actions → Windows 安装包** 打开对应 tag 的成功运行，在 **Artifacts** 下载 `CatMod-Windows-x64-beta.zip`。 [GitHub Actions 打包页](https://github.com/RTGMS/mewgenics-catmod/actions/workflows/build-windows.yml)
 
 ### 1. 确认游戏版本和目录
 
@@ -59,6 +59,8 @@
 4. 想挑出征队时点 AutoCattery 的 **次日战斗猫推荐**。已有 AutoCattery 用户配置会覆盖新的默认值。需要单击执行时，F10 的「只读模式」关、「单击执行模式」开，`user_config.json` 中的 `general.safe_mode` 为 `false`。
 
 ## 从源码构建
+
+需要新的 GitHub 安装包时，在待打包的提交上创建 tag，然后推送该 tag，例如 `git tag -a v0.1.0-beta.1 -m "CatMod v0.1.0-beta.1"` 和 `git push origin v0.1.0-beta.1`。
 
 随工作区提供的 Windows x64 ZIP 是交叉编译测试包。已验证二进制和界面资源，并离线验证了 F8 五房执行、缺禁育家具时按单猫房分配，以及单击整理分批执行。首次进游戏请用备份存档验证摆放、搬猫、清便和推荐入口。
 
