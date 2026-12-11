@@ -60,7 +60,7 @@
 
 ## 从源码构建
 
-需要新的 GitHub 安装包时，在待打包的提交上创建 tag，然后推送该 tag，例如 `git tag -a v0.1.0-beta.1 -m "CatMod v0.1.0-beta.1"` 和 `git push origin v0.1.0-beta.1`。
+需要新的 GitHub 安装包时，在待打包的提交上创建 tag，然后推送该 tag，例如 `git tag -a v0.1.0-beta.2 -m "CatMod v0.1.0-beta.2"` 和 `git push origin v0.1.0-beta.2`。
 
 随工作区提供的 Windows x64 ZIP 是交叉编译测试包。已验证二进制和界面资源，并离线验证了 F8 五房执行、缺禁育家具时按单猫房分配，以及单击整理分批执行。首次进游戏请用备份存档验证摆放、搬猫、清便和推荐入口。
 
@@ -70,7 +70,7 @@
 python tools/build_windows.py --game "D:\Steam\steamapps\common\Mewgenics\Mewgenics.exe" --zig "D:\zig\zig.exe"
 ```
 
-命令校验游戏和上游源码包，构建 `dist/CatMod-Windows-x64-beta.zip`。`--game` 可省略，GitHub Actions 使用仓库中固定的游戏校验数据。两种构建都保留启动时的游戏版本、函数入口和界面资源校验。生成的 ZIP 按上面的安装步骤使用。
+命令校验游戏和上游源码包，构建 `dist/CatMod-Windows-x64-beta.zip`。`--game` 可省略，GitHub Actions 使用仓库中固定的游戏校验数据。两种构建都保留启动时的游戏版本、函数入口和界面资源校验。加 `--zig-cattery` 可使用和 GitHub Actions 相同的 Zig 构建方式。生成的 ZIP 按上面的安装步骤使用。
 
 若已有上游源码，可先运行 `python tools/prepare_sources.py --cattery-source <AutoCattery目录> --furniture-source <mewgenics-mods目录> --output .build/prepared`，再给构建命令加 `--prepared .build/prepared`。AutoCattery 使用 v0.5.35 完整正式版源码包，家具源码固定在 `5b28c8d14e71e340f0e6d705e09a1918fc470f2d`。
 

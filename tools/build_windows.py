@@ -1,10 +1,12 @@
 """下载固定版本依赖、构建两个 Windows DLL，并打成自用安装包。"""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -59,16 +61,65 @@ def sources(root):
             root / "mewgenics-mods-5b28c8d14e71e340f0e6d705e09a1918fc470f2d")
 
 
+def build_cattery_with_zig(cattery, zig):
+    """按固定版 AutoCattery 的目标清单构建 Windows x64 DLL 和界面。"""
+    cmake = (cattery / "CMakeLists.txt").read_text(encoding="utf-8")
+    target = re.search(r"add_library\(auto_cattery_core STATIC\s+([^)]*)\)", cmake)
+    version = re.search(r"project\(AutoCattery VERSION ([\d.]+) ", cmake)
+    if not target or not version:
+        raise ValueError("无法识别 AutoCattery 的编译目标")
+    files = target[1].split() + ["src/mod_main.cpp", "third_party/mew_ui_api/src/native/mew_ui_api.c"]
+    options = [
+        "-target", "x86_64-windows-gnu", "-O2", "-fms-extensions", "-DNDEBUG",
+        "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS",
+        f'-DAUTOCATTERY_VERSION="{version[1]}"',
+        "-Iinclude", "-Isrc/ui", "-Ithird_party/json/include",
+        "-Ithird_party/mewjector", "-Ithird_party/mew_ui_api/src/native",
+    ]
+    objects = Path("build/zig-objects")
+    (cattery / objects).mkdir(parents=True, exist_ok=True)
+    dll = Path("build/out/Release/AutoCattery.dll")
+    (cattery / dll.parent).mkdir(parents=True, exist_ok=True)
+
+    def compile_source(source):
+        """对每个翻译单元使用对应的 Zig 驱动和同一套目标配置。"""
+        obj = objects / f"{source.replace('/', '_')}.obj"
+        driver = "cc" if source.endswith(".c") else "c++"
+        standard = ["-std=c++20"] if driver == "c++" else []
+        result = subprocess.run([str(zig), driver, *options, *standard, "-c", source, "-o", str(obj)],
+                                cwd=cattery, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode:
+            raise RuntimeError(f"AutoCattery 编译失败 {source}\n{result.stdout.decode('utf-8', 'replace')}")
+        return str(obj)
+
+    with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
+        linked = list(pool.map(compile_source, files))
+    subprocess.run([str(zig), "c++", "-target", "x86_64-windows-gnu", "-shared", *linked,
+                    "-lbcrypt", "-luser32", "-lkernel32", "-o", str(dll)], cwd=cattery, check=True)
+    subprocess.run([sys.executable, "-B", "tools/build_house_ui_asset.py",
+                    "third_party/mew_ui_api/swfs/house_ui_test.swf", "build/generated/auto_cattery_house.swf"],
+                   cwd=cattery, check=True)
+    print(f"AutoCattery DLL 已构建，编译单元 {len(linked)}")
+
+
+def build_cattery_with_cmake(cattery, cmake):
+    """保留本地原有的 Visual Studio 编译入口。"""
+    cattery_build = cattery / "build"
+    subprocess.run([cmake, "-S", str(cattery), "-B", str(cattery_build),
+                    "-G", "Visual Studio 17 2022", "-A", "x64",
+                    "-DAUTOCATTERY_BUILD_TESTS=OFF", f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
+    subprocess.run([cmake, "--build", str(cattery_build), "--config", "Release",
+                    "--target", "AutoCattery", "--parallel"], check=True)
+
+
 def assemble(options, sources_root):
     """编译原生 Mod 与匹配的界面资源，保留各自的加载目录。"""
     cattery = sources_root / "AutoCattery"
-    cattery_build = cattery / "build"
     furniture = sources_root / "MewgenicsMods/mods/auto-furniture"
-    subprocess.run([options.cmake, "-S", str(cattery), "-B", str(cattery_build),
-                    "-G", "Visual Studio 17 2022", "-A", "x64",
-                    "-DAUTOCATTERY_BUILD_TESTS=OFF", f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
-    subprocess.run([options.cmake, "--build", str(cattery_build), "--config", "Release",
-                    "--target", "AutoCattery", "--parallel"], check=True)
+    if options.zig_cattery:
+        build_cattery_with_zig(cattery, options.zig)
+    else:
+        build_cattery_with_cmake(cattery, options.cmake)
     guard_args = (["--exe", str(options.game)] if options.game else
                   ["--guard", str(FURNITURE_GAME_GUARD)])
     subprocess.run([sys.executable, "-B", str(furniture / "build.py"),
@@ -131,6 +182,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path, help="Mewgenics.exe 的完整路径，省略时使用固定版本校验数据")
     parser.add_argument("--zig", type=Path, required=True, help="Zig 0.15.2 的 zig.exe")
+    parser.add_argument("--zig-cattery", action="store_true", help="同时使用 Zig 编译 AutoCattery")
     parser.add_argument("--cmake", default="cmake", help="CMake 3.25+ 的命令或路径")
     parser.add_argument("--output", type=Path, default=ROOT / "dist/CatMod-Windows-x64-beta.zip")
     parser.add_argument("--prepared", type=Path, help="已运行 prepare_sources.py 的目录")
@@ -143,8 +195,10 @@ def main():
         options.game = options.game.resolve()
         if not options.game.is_file() or digest(options.game) != SUPPORTED_GAME_SHA256:
             parser.error("只接受已核对的 Mewgenics 1.1.21239（Steam build 25143593）。")
-    if not options.zig.is_file() or shutil.which(options.cmake) is None:
-        parser.error("请提供有效的 Zig 和 CMake。")
+    if not options.zig.is_file():
+        parser.error("请提供有效的 Zig。")
+    if not options.zig_cattery and shutil.which(options.cmake) is None:
+        parser.error("请提供有效的 CMake，或使用 --zig-cattery。")
     if options.output.exists():
         parser.error("请提供一个尚不存在的 ZIP 输出路径。")
     if options.prepared:
