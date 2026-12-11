@@ -29,7 +29,7 @@ Pair Candidate(CatId a, CatId b, int coverage, int shared, std::optional<double>
     return result;
 }
 
-/** 验证整套规划会留住固定猫，并在待战房缺少禁育时停止。 */
+/** 验证刺激不足仍可配种，缺禁育时只填安全位置。 */
 void TestRoomPlan() {
     snapshot::HouseSnapshot house;
     house.snapshot_id = 1;
@@ -85,9 +85,29 @@ void TestRoomPlan() {
     auto plan = PlanFiveRooms(input, pairs);
     assert(plan.move_execution_allowed && plan.moves.size() == 2);
     assert(std::ranges::all_of(plan.moves, [](const auto& move) { return move.to_room == CATMOD_CORE_ROOM; }));
-    house.rooms[2].attributes->breed_suppression = 0;
+    house.rooms[0].attributes->stimulation = 8;
+    house.rooms[1].attributes->stimulation = 12;
     plan = PlanFiveRooms(input, pairs);
-    assert(!plan.move_execution_allowed && !plan.validation_errors.empty() && plan.moves.empty());
+    assert(plan.move_execution_allowed && plan.moves.size() == 2);
+    const auto reports_low_stimulation = [](const auto& warning) { return warning.starts_with("刺激未达"); };
+    assert(std::ranges::count_if(plan.warnings, reports_low_stimulation) == 2);
+
+    house.rooms[2].attributes->breed_suppression = 0;
+    for (double mutation_room_suppression : {1.0, 0.0}) {
+        house.rooms[4].attributes->breed_suppression = mutation_room_suppression;
+        plan = PlanFiveRooms(input, pairs);
+        assert(plan.move_execution_allowed && plan.moves.size() == 3);
+        assert(std::ranges::none_of(plan.moves, [](const auto& move) { return move.cat_id == 4; }));
+        const auto parked = std::ranges::find(plan.moves, 3, &room_planning::PlannedMove::cat_id);
+        assert(parked != plan.moves.end() && parked->to_room == CATMOD_MUTATION_ROOM);
+        if (mutation_room_suppression == 0) assert(parked == std::prev(plan.moves.end()));
+    }
+    house.rooms[1].attributes->comfort = CATMOD_PAIR_OCCUPANCY;
+    house.rooms[0].attributes->comfort = CATMOD_PAIR_OCCUPANCY;
+    house.rooms[2].attributes->appeal = CATMOD_SKIP_STRAY_APPEAL;
+    plan = PlanFiveRooms(input, pairs);
+    assert(!plan.move_execution_allowed && plan.moves.empty() && !plan.validation_errors.empty());
+    assert(plan.validation_errors.front().find("安全位置不足") != std::string::npos);
 }
 
 int main() {

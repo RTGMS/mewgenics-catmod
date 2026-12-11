@@ -9,6 +9,8 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPPORTED_GAME_SHA256 = "4127cd6a792ae528bca6f65a8873dd61789591937d87656c2b586a5e30eb77ea"
+# 家具 DLL 与安装元数据对外显示相同的 CatMod 版本。
+FURNITURE_VERSION = "0.2.3-catmod-beta"
 
 
 def replace(path, before, after):
@@ -76,6 +78,34 @@ def prepare_cattery(root):
             '    return {{}, ErrorCode::RoomDataUnavailable, room_plan.validation_errors.front()};\n'
             '  }\n\n  PreviewBundle bundle;')
 
+    # 同猫数的其他存档可能有完全不同的房间家具和族谱。
+    adapter = root / "src/ui/runtime_matched_save_snapshot_adapter.cpp"
+    replace(adapter, '#include <sstream>', '#include <sstream>\n#include <unordered_set>')
+    replace(adapter,
+            '    const auto selected = std::ranges::find_if(\n'
+            '        candidates.value,\n'
+            '        [expected_cats](const auto& candidate) {\n'
+            '            return candidate.cats.size() == expected_cats;\n'
+            '        });',
+            '    std::unordered_set<snapshot::CatId> runtime_ids;\n'
+            '    if (runtime_state) {\n'
+            '        for (const auto& cat : runtime_state->cats) runtime_ids.insert(cat.cat_id);\n'
+            '    }\n'
+            '    const auto matches = [&](const auto& candidate) {\n'
+            '        if (candidate.cats.size() != expected_cats) return false;\n'
+            '        if (!runtime_state) return true;\n'
+            '        auto remaining = runtime_ids;\n'
+            '        return remaining.size() == expected_cats && std::ranges::all_of(\n'
+            '            candidate.cats, [&](const auto& cat) { return remaining.erase(cat.id) == 1; });\n'
+            '    };\n'
+            '    const auto selected = std::ranges::find_if(candidates.value, matches);\n'
+            '    if (runtime_state && selected != candidates.value.end() &&\n'
+            '        std::find_if(std::next(selected), candidates.value.end(), matches) != candidates.value.end()) {\n'
+            '        return {{}, ErrorCode::CatDataUnavailable, "多份存档的猫 ID 相同，无法确定当前存档。"};\n'
+            '    }')
+    replace(adapter, 'no save snapshot matches the current House cat count',
+            'no save snapshot matches the current House cats')
+
     facade_header = root / "include/auto_cattery/workflow/organize_workflow_facade.hpp"
     replace(facade_header, "    [[nodiscard]] Result<void> ApplyConfig(Config config);",
             "    // 只有明确允许写入时，单击整理才自动提交内部预览。\n"
@@ -140,6 +170,8 @@ def prepare_cattery(root):
             '            label = english_ ? "Five rooms needed" : "需要五间房";\n'
             '        } else if (detail.find("no save snapshot matches") != std::string_view::npos) {\n'
             '            label = english_ ? "Save and retry" : "保存后重试";\n'
+            '        } else if (detail.find("多份存档的猫 ID 相同") != std::string_view::npos) {\n'
+            '            label = english_ ? "Multiple matching saves" : "存档无法区分";\n'
             '        }\n'
             '        enabled = false;')
 
@@ -172,10 +204,51 @@ def prepare_cattery(root):
     prepare_native_build(root)
 
 
+def prepare_furniture_build(build):
+    """允许 CI 读取锁定的游戏校验数据，继续复用上游构建和资源校验。"""
+    replace(build, "import hashlib\n", "import hashlib\nimport json\n")
+    replace(build, "def main():\n",
+            'def game_guards(args):\n'
+            '    """从游戏或已核对的版本记录取得相同的运行时校验数据。"""\n'
+            '    if args.exe:\n'
+            '        data = args.exe.read_bytes()\n'
+            '        if hashlib.sha256(data).hexdigest() != EXPECTED:\n'
+            '            raise SystemExit("Unsupported executable. No DLL built.")\n'
+            '        return {"UPDATE_BYTES": rva_bytes(data, 0x1A5AB0),\n'
+            '                "INPUT_BYTES": rva_bytes(data, 0xC36110),\n'
+            '                "HIT_BYTES": rva_bytes(data, 0x97F0E0),\n'
+            '                "HOVER_BYTES": rva_bytes(data, 0x1A0880)}\n'
+            '    guard = json.loads(args.guard.read_text(encoding="ascii"))\n'
+            '    expected_names = ("UPDATE_BYTES", "INPUT_BYTES", "HIT_BYTES", "HOVER_BYTES")\n'
+            '    if guard["game_sha256"] != EXPECTED or set(guard["prologue_bytes"]) != set(expected_names):\n'
+            '        raise SystemExit("游戏校验数据与支持版本不一致。")\n'
+            '    checks = {name: bytes.fromhex(guard["prologue_bytes"][name]) for name in expected_names}\n'
+            '    if any(len(value) != 64 for value in checks.values()):\n'
+            '        raise SystemExit("游戏校验数据长度错误。")\n'
+            '    return checks\n'
+            '\n\n'
+            'def main():\n')
+    replace(build, '    parser.add_argument("--exe", type=Path, required=True)',
+            '    source = parser.add_mutually_exclusive_group(required=True)\n'
+            '    source.add_argument("--exe", type=Path)\n'
+            '    source.add_argument("--guard", type=Path)')
+    replace(build, '    data = args.exe.read_bytes()\n'
+            '    if hashlib.sha256(data).hexdigest() != EXPECTED:\n'
+            '        raise SystemExit("Unsupported executable. No DLL built.")',
+            '    checks = game_guards(args)')
+    replace(build, ',\n              "UPDATE_BYTES": rva_bytes(data, 0x1A5AB0),\n'
+            '              "INPUT_BYTES": rva_bytes(data, 0xC36110),\n'
+            '              "HIT_BYTES": rva_bytes(data, 0x97F0E0),\n'
+            '              "HOVER_BYTES": rva_bytes(data, 0x1A0880)}',
+            ',\n              **checks}')
+
+
 def prepare_furniture(root):
     """扩展 Auto Furniture 的原生布局搜索和事务，添加五房批处理。"""
     mod = root / "mods/auto-furniture"
     copy_overlays(mod, ("five_room_layout.h", "five_room_furniture_profile.h", "five_room_furniture.h"))
+    prepare_furniture_build(mod / "build.py")
+    (mod / "VERSION").write_text(f"{FURNITURE_VERSION}\n", encoding="ascii")
     planner = mod / "planner.h"
     replace(planner, '#include "solver.h"', '#include "solver.h"\n'
             '#include "five_room_furniture_profile.h"\n'
@@ -190,13 +263,54 @@ def prepare_furniture(root):
     replace(planner, 'strcmp(name,stat_names[j]))j++;', 'strcmp(name,profile_stat_name(j)))j++;')
     replace(planner, 'strcmp(name,stat_names[j]))stats[j]+=value;',
             'strcmp(name,profile_stat_name(j)))stats[j]+=value;')
+    replace(planner, '        if(!metadata(item,&shape,&utility)||!read_shape(item,&shape,asset)) {',
+            '        if(!metadata(item,&shape,&utility)||!read_shape(item,&shape,asset)) {\n'
+            '            if(catmod_profile && !here)continue; /* 无法建模的闲置家具原地保留。 */')
     replace(planner, '    problem.caps=caps;if(maximum)',
-            '    problem.target_only=catmod_profile && catmod_profile->target_only;\n'
+            '    if(catmod_profile) {\n'
+            '        problem.target_only=1;\n'
+            '        problem.priority_targets=catmod_profile->priority_targets;\n'
+            '        problem.maximize=catmod_profile->maximize;\n'
+            '        if(catmod_profile->prefer_suppression)\n'
+            '            problem.suppression_target=catmod_profile->suppression_axis+1;\n'
+            '    }\n'
             '    problem.caps=caps;if(maximum)')
 
-    # 先满足数值门槛，再用最少件数，避免第一间把共享库存吃空。
+    # 禁育、舒适健康和刺激分别比较，避免大数值刺激缺口压过适住性。
     solver = mod / "solver.h"
-    replace(solver, '    unsigned selected,targets,caps;', '    unsigned selected,targets,caps;\n    int target_only;')
+    replace(solver, '    unsigned selected,targets,caps;',
+            '    unsigned selected,targets,caps,priority_targets,maximize;\n'
+            '    int target_only,suppression_target;')
+    replace(solver, '/* Caps, minimum targets, selected stats, then unselected stats. */',
+            '/* 比较指定目标的缺口，先比较最大的缺口。 */\n'
+            'static int af_compare_targets(const AFProblem* p,const double a[AF_STATS],'
+            'const double b[AF_STATS],unsigned targets) {\n'
+            '    double av[AF_STATS],bv[AF_STATS];int n=0;\n'
+            '    for(int i=0;i<AF_STATS;i++)if(targets&(1u<<i)) {\n'
+            '        av[n]=fmax(0,p->minimum[i]-a[i]);bv[n++]=fmax(0,p->minimum[i]-b[i]);\n'
+            '    }\n'
+            '    af_sort(av,n);af_sort(bv,n);\n'
+            '    for(int i=n-1;i>=0;i--)if(fabs(av[i]-bv[i])>1e-8)return av[i]<bv[i]?1:-1;\n'
+            '    return 0;\n'
+            '}\n'
+            '/* Caps, minimum targets, selected stats, then unselected stats. */')
+    replace(solver, '    n=0;\n    for(int i=0;i<AF_STATS;i++)if((p->targets&p->selected)&(1u<<i)) {\n'
+            '        av[n]=fmax(0,p->minimum[i]-a[i]);bv[n++]=fmax(0,p->minimum[i]-b[i]);\n'
+            '    }\n'
+            '    af_sort(av,n);af_sort(bv,n);\n'
+            '    for(int i=n-1;i>=0;i--)if(fabs(av[i]-bv[i])>1e-8)return av[i]<bv[i]?1:-1;',
+            '    if(p->suppression_target) {\n'
+            '        int i=p->suppression_target-1;\n'
+            '        int left=a[i]>CATMOD_BREED_SUPPRESSION,right=b[i]>CATMOD_BREED_SUPPRESSION;\n'
+            '        if(left!=right)return left?1:-1;\n'
+            '    }\n'
+            '    int cmp=af_compare_targets(p,a,b,p->priority_targets);\n'
+            '    if(cmp)return cmp;\n'
+            '    cmp=af_compare_targets(p,a,b,p->targets&p->selected);\n'
+            '    if(cmp)return cmp;\n'
+            '    for(int i=0;i<AF_STATS;i++)if((p->maximize&(1u<<i))&&fabs(a[i]-b[i])>1e-8)\n'
+            '        return a[i]>b[i]?1:-1;')
+    replace(solver, '#include <stdlib.h>', '#include <stdlib.h>\n#include "five_room_layout.h"')
     replace(solver, '    n=0;\n    for(int i=0;i<AF_STATS;i++)if(p->selected&(1u<<i)){av[n]=a[i];bv[n++]=b[i];}',
             '    if(p->target_only)return 0;\n'
             '    n=0;\n    for(int i=0;i<AF_STATS;i++)if(p->selected&(1u<<i)){av[n]=a[i];bv[n++]=b[i];}')
@@ -213,7 +327,7 @@ def prepare_furniture(root):
     replace(ui, '    if(!ui_live()) {\n        ui_state.text_ready=0;',
             '    if(!ui_live()) {\n'
             '        catmod_furniture_tick(ui);\n'
-            '        catmod_furniture_key=0;\n        control_hide(&ui_state.catmod_status);\n'
+            '        control_hide(&ui_state.catmod_status);\n'
             '        ui_state.text_ready=0;')
     replace(ui, '    ui_action(ui);\n    for(unsigned i=0;i<ui_state.count;i++) {',
             '    catmod_furniture_tick(ui);\n'
@@ -224,8 +338,10 @@ def prepare_furniture(root):
             '        catmod_furniture_status(x,y,s);\n'
             '        if(catmod_furniture.active)return;\n'
             '        for(unsigned i=0;i<ui_state.count;i++) {')
-    replace(ui, '    int type=integer(event,0);',
-            '    int type=integer(event,0);\n    if(catmod_furniture_input(type,event))return 0;')
+    replace(ui, '    if(!ui_live())return original_input(input,event);\n    int type=integer(event,0);',
+            '    const int live=ui_live();\n    int type=integer(event,0);\n'
+            '    if(catmod_furniture_input(type,event,live))return 0;\n'
+            '    if(!live)return original_input(input,event);')
 
 
 def prepare(cattery, furniture, target):

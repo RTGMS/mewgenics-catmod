@@ -16,4 +16,7 @@
 #define CATMOD_TRANSITION_COI 0.4375
 #define CATMOD_BREED_SUPPRESSION 0.99
 
+/* 每只猫占用一点舒适度。两只种猫住进去后仍需大于零。 */
+#define CATMOD_PAIR_OCCUPANCY 2
+
 #endif

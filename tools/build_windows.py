@@ -13,7 +13,7 @@ import tempfile
 from urllib.request import urlopen
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from prepare_sources import ROOT, SUPPORTED_GAME_SHA256, prepare
+from prepare_sources import FURNITURE_VERSION, ROOT, SUPPORTED_GAME_SHA256, prepare
 
 
 # 使用正式版的完整依赖包和实测过锚点的家具源码提交。
@@ -26,6 +26,8 @@ FURNITURE_TAR = (
     "https://codeload.github.com/anitosq/mewgenics-mods/tar.gz/5b28c8d14e71e340f0e6d705e09a1918fc470f2d",
     "fabc4e2735822df2316b40a890de859b24109334a70ab92f4e234c66b747df7d",
 )
+# 支持版本的校验数据来自 Auto Furniture 0.2.3 上游发行版。
+FURNITURE_GAME_GUARD = ROOT / "tools/furniture_game_guard.json"
 
 
 def digest(path):
@@ -67,8 +69,10 @@ def assemble(options, sources_root):
                     "-DAUTOCATTERY_BUILD_TESTS=OFF", f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
     subprocess.run([options.cmake, "--build", str(cattery_build), "--config", "Release",
                     "--target", "AutoCattery", "--parallel"], check=True)
+    guard_args = (["--exe", str(options.game)] if options.game else
+                  ["--guard", str(FURNITURE_GAME_GUARD)])
     subprocess.run([sys.executable, "-B", str(furniture / "build.py"),
-                    "--exe", str(options.game), "--zig", str(options.zig)], check=True)
+                    *guard_args, "--zig", str(options.zig)], check=True)
     package(sources_root, options.output)
 
 
@@ -107,7 +111,7 @@ def package(sources_root, output):
             raise ValueError(f"构建产物缺失：{name}")
     manifest = f"{data}/AutoFurniture/description.json"
     description = {"title": "Auto Furniture - CatMod", "author": "anitosq / chenwenjia",
-                   "version": "0.2.3-catmod-beta", "description": "家具模式按 F8 整理五房。"}
+                   "version": FURNITURE_VERSION, "description": "家具模式按 F8 整理五房。"}
     names = sorted([*payload, manifest])
     output.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output, "x", compression=ZIP_DEFLATED) as archive:
@@ -123,9 +127,9 @@ def package(sources_root, output):
 
 
 def main():
-    """只在有目标游戏执行文件和原生开发工具的 Windows 上构建。"""
+    """使用 Windows 原生工具构建，可选用游戏执行文件重新校验版本。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--game", type=Path, required=True, help="Mewgenics.exe 的完整路径")
+    parser.add_argument("--game", type=Path, help="Mewgenics.exe 的完整路径，省略时使用固定版本校验数据")
     parser.add_argument("--zig", type=Path, required=True, help="Zig 0.15.2 的 zig.exe")
     parser.add_argument("--cmake", default="cmake", help="CMake 3.25+ 的命令或路径")
     parser.add_argument("--output", type=Path, default=ROOT / "dist/CatMod-Windows-x64-beta.zip")
@@ -133,11 +137,12 @@ def main():
     options = parser.parse_args()
     if os.name != "nt":
         parser.error("此构建需要 Windows x64 和 Visual Studio 2022。")
-    options.game = options.game.resolve()
     options.zig = options.zig.resolve()
     options.output = options.output.resolve()
-    if not options.game.is_file() or digest(options.game) != SUPPORTED_GAME_SHA256:
-        parser.error("只接受已核对的 Mewgenics 1.1.21239（Steam build 25143593）。")
+    if options.game:
+        options.game = options.game.resolve()
+        if not options.game.is_file() or digest(options.game) != SUPPORTED_GAME_SHA256:
+            parser.error("只接受已核对的 Mewgenics 1.1.21239（Steam build 25143593）。")
     if not options.zig.is_file() or shutil.which(options.cmake) is None:
         parser.error("请提供有效的 Zig 和 CMake。")
     if options.output.exists():

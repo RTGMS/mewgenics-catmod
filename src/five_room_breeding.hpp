@@ -228,7 +228,8 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
         if (room == input.snapshot.rooms.end() || !room->attributes || cap == input.room_capabilities.end() ||
             cap->can_receive_residents != CapabilityState::Yes || cap->can_release_residents != CapabilityState::Yes ||
             cap->native_capacity_gate != CapabilityState::Yes || cap->player_locked != CapabilityState::No ||
-            cap->special_room != CapabilityState::No || cap->forced_residents_present != CapabilityState::No) {
+            cap->special_room != CapabilityState::No || cap->forced_residents_present != CapabilityState::No ||
+            !std::isfinite(room->attributes->breed_suppression)) {
             plan.validation_errors.push_back("五房尚未解锁或房间状态未知：" + id);
             return plan;
         }
@@ -236,21 +237,20 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
         capacity[id] = cap->confirmed_hard_capacity.value_or(input.snapshot.cats.size());
         appeal += room->attributes->appeal;
     }
+    bool single_cat_room{};
     for (const auto* id : {CATMOD_COMBAT_ROOM, CATMOD_MUTATION_ROOM}) {
         if (attributes.at(id)->breed_suppression <= CATMOD_BREED_SUPPRESSION) {
-            plan.validation_errors.push_back("请先整理家具；该房缺少禁止繁殖效果：" + std::string(id));
+            capacity.at(id) = std::min<std::size_t>(1, capacity.at(id));
+            single_cat_room = true;
+            plan.warnings.push_back("缺少禁止繁殖效果，只安排一只猫：" + std::string(id));
         }
     }
-    for (const auto* id : {CATMOD_WASH_ROOM, CATMOD_CORE_ROOM, CATMOD_STRAY_ROOM}) {
-        if (attributes.at(id)->breed_suppression > CATMOD_BREED_SUPPRESSION ||
-            capacity.at(id) < std::min<std::size_t>(2, input.snapshot.cats.size())) {
-            plan.validation_errors.push_back("繁殖房被禁育或装不下一对猫：" + std::string(id));
-        }
-    }
-    if (!plan.validation_errors.empty()) return plan;
-    if (attributes.at(CATMOD_CORE_ROOM)->stimulation < CATMOD_CORE_STIMULATION ||
-        attributes.at(CATMOD_WASH_ROOM)->stimulation < CATMOD_WASH_STIMULATION) {
-        plan.warnings.push_back("家具库存暂未达到核心房 32／洗血房 25 刺激目标");
+    for (const auto& [room, target] : {std::pair{CATMOD_CORE_ROOM, CATMOD_CORE_STIMULATION},
+                                    std::pair{CATMOD_WASH_ROOM, CATMOD_WASH_STIMULATION}}) {
+        if (attributes.at(room)->stimulation < target)
+            plan.warnings.push_back("刺激未达家具目标，按当前刺激规划：" + std::string(room));
+        if (attributes.at(room)->health <= 0)
+            plan.warnings.push_back("种猫房健康度不为正：" + std::string(room));
     }
     if (!input.snapshot.capabilities.read_relationships) {
         plan.validation_errors.push_back("族谱数据暂不可用，无法选择繁殖猫");
@@ -285,14 +285,21 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
             breeders.emplace(cat.id, &cat);
     }
     std::ranges::sort(movable, {}, &CatSnapshot::id);
-    if (counts[CATMOD_COMBAT_ROOM] > capacity.at(CATMOD_COMBAT_ROOM)) {
-        plan.validation_errors.push_back("待战房固定住猫超过容量");
-        return plan;
+    for (const auto* room : {CATMOD_COMBAT_ROOM, CATMOD_MUTATION_ROOM}) {
+        if (counts[room] > capacity.at(room)) {
+            plan.validation_errors.push_back(
+                attributes.at(room)->breed_suppression <= CATMOD_BREED_SUPPRESSION
+                    ? "缺少禁止繁殖效果，房内已有多只固定猫：" + std::string(room)
+                    : "固定住猫超过房间容量：" + std::string(room));
+            return plan;
+        }
     }
     const auto can_pair = [&](const char* room) {
-        const bool available = counts[room] == 0 && capacity.at(room) >= 2 && attributes.at(room)->comfort > 0;
+        const auto& stats = *attributes.at(room);
+        const bool available = counts[room] == 0 && capacity.at(room) >= CATMOD_PAIR_OCCUPANCY &&
+            stats.comfort > CATMOD_PAIR_OCCUPANCY && stats.breed_suppression <= CATMOD_BREED_SUPPRESSION;
         if (!available) {
-            plan.warnings.push_back("种猫房有固定住猫、容量不足或舒适度不为正：" + std::string(room));
+            plan.warnings.push_back("种猫房有固定住猫、容量不足、禁育或入住后的舒适度不为正：" + std::string(room));
         }
         return available;
     };
@@ -303,7 +310,7 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
         if (!pair) return;
         destinations.emplace(pair->cat_a_id, room);
         destinations.emplace(pair->cat_b_id, room);
-        counts[room] = 2;
+        counts[room] = CATMOD_PAIR_OCCUPANCY;
     };
     place_pair(selected.core, CATMOD_CORE_ROOM);
     place_pair(selected.wash, CATMOD_WASH_ROOM);
@@ -313,12 +320,25 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
     if (selected.wash_step == 0 && !selected.stable_core)
         plan.warnings.push_back("种子期：优先用互补基础属性积累全七");
 
+    // 单猫房优先留下原住猫，避免两间单猫房交换住猫。
+    const auto is_single_cat_room = [&](const std::string& room) {
+        return (room == CATMOD_COMBAT_ROOM || room == CATMOD_MUTATION_ROOM) &&
+            attributes.at(room)->breed_suppression <= CATMOD_BREED_SUPPRESSION;
+    };
+    for (const auto* cat : movable) {
+        if (!cat->room_id || !is_single_cat_room(*cat->room_id) || destinations.contains(cat->id)) continue;
+        const auto& room = *cat->room_id;
+        if (counts[room] >= capacity.at(room)) continue;
+        destinations.emplace(cat->id, room);
+        ++counts[room];
+    }
+
     // 变异房优先收纳繁育池和战斗推荐池之外的成年猫。
     for (const auto* cat : movable) {
-        if (destinations.contains(cat->id) || counts[CATMOD_MUTATION_ROOM] >= 2 ||
+        if (destinations.contains(cat->id) || counts[CATMOD_MUTATION_ROOM] >= CATMOD_PAIR_OCCUPANCY ||
             counts[CATMOD_MUTATION_ROOM] >= capacity.at(CATMOD_MUTATION_ROOM) ||
             attributes.at(CATMOD_MUTATION_ROOM)->mutation <= 0 ||
-            attributes.at(CATMOD_MUTATION_ROOM)->comfort <= 0) continue;
+            attributes.at(CATMOD_MUTATION_ROOM)->comfort <= counts[CATMOD_MUTATION_ROOM] + 1) continue;
         const auto decision = std::ranges::find(input.classification.decisions, cat->id, &classification::CatDecision::cat_id);
         if (cat->life_stage == snapshot::LifeStage::Adult && cat->injured == snapshot::TriState::No &&
             !decision->combat_recommended && !decision->breeding_core && !decision->breeding_reserve &&
@@ -336,7 +356,9 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
             break;
         }
         if (!destinations.contains(cat->id)) {
-            plan.validation_errors.push_back("待战和变异房容量不足；请先腾出空间");
+            plan.validation_errors.push_back(single_cat_room
+                ? "缺少禁止繁殖效果，待战和变异房的安全位置不足"
+                : "待战和变异房容量不足；请先腾出空间");
             return plan;
         }
     }
@@ -350,11 +372,12 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
         const auto& room = destinations.at(cat.id);
         const auto from = cat.room_id.value_or("Outside");
         if (from == room) continue;
-        const int priority = from == CATMOD_WASH_ROOM || from == CATMOD_CORE_ROOM ||
-            from == CATMOD_STRAY_ROOM ? 1 : 0;
+        const bool leaves_breeding_room = from == CATMOD_WASH_ROOM || from == CATMOD_CORE_ROOM ||
+            from == CATMOD_STRAY_ROOM;
+        const int priority = is_single_cat_room(room) ? 0 : (is_single_cat_room(from) || leaves_breeding_room ? 2 : 1);
         plan.moves.push_back({cat.id, from, room, "五房培养分配", priority, true});
     }
-    // 优先搬出繁育房的多余住猫，再补入另一间的种猫。
+    // 先腾出单猫房，再让新住猫进入。
     std::ranges::sort(plan.moves, [](const auto& a, const auto& b) {
         return std::tuple{-a.priority, a.cat_id} < std::tuple{-b.priority, b.cat_id};
     });
