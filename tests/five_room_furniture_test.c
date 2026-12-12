@@ -41,8 +41,13 @@ int main(void) {
         for (unsigned j = 0; j < i; ++j)
             assert(strcmp(profile->room, catmod_profiles[j].room));
         const unsigned suppression = CM_BIT(profile->suppression_axis);
-        AFProblem problem = {.width = 2, .height = 2, .selected = profile->selected,
-            .targets = profile->targets, .caps = profile->caps, .target_only = 1};
+        static AFProblem problem;
+        memset(&problem, 0, sizeof(problem));
+        problem.width = problem.height = 2;
+        problem.selected = profile->selected;
+        problem.targets = profile->targets;
+        problem.caps = profile->caps;
+        problem.target_only = 1;
         memcpy(problem.minimum, profile->minima, sizeof(profile->minima));
         assert(af_valid_problem(&problem));
         double with_statue[AF_STATS] = {0};

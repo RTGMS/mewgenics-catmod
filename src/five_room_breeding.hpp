@@ -4,9 +4,13 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <optional>
+#include <set>
 #include <span>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "auto_cattery/breeding/domain.hpp"
 #include "auto_cattery/room_planning/domain.hpp"
@@ -64,6 +68,8 @@ struct BreedingAssignments {
     const Pair* prescreen{};
     bool stable_core{};
     int wash_step{};
+    int wash_round{};
+    bool backcross{};
 };
 
 /** 当前能容纳一对猫的房间。 @author chenwenjia */
@@ -71,133 +77,245 @@ struct BreedingRooms {
     bool core{}, wash{}, prescreen{};
 };
 
-/** 两个配对不可占用同一只猫，除非洗血第二步接管核心种猫。 */
+/** 不同房间不得占用同一只猫。 */
 inline bool SharesCat(const Pair& left, const Pair* right) {
     return right && (left.cat_a_id == right->cat_a_id ||
         left.cat_a_id == right->cat_b_id || left.cat_b_id == right->cat_a_id ||
         left.cat_b_id == right->cat_b_id);
 }
 
-/** 判断半血猫与另一只全七的组合是否真的降低原配对 COI。 */
-inline bool IsWashFinisher(
-    const Pedigree& pedigree, const Coefficients& coefficients,
-    const CatSnapshot& half, const CatSnapshot& partner, double next_coi) {
-    const auto entry = pedigree.find(half.id);
-    if (entry == pedigree.end() || !entry->second->parent_a_id ||
-        !entry->second->parent_b_id || CountSevens(partner) != 7 ||
-        entry->second->inbreeding_coefficient != 0.0 ||
-        ParentOf(pedigree, partner.id, half.id) || ParentOf(pedigree, half.id, partner.id)) {
-        return false;
+/** 候选猫与历史亲本分开。固定、受保护的猫可用于核对族谱，但不能被调动。 */
+struct BreedingHistory {
+    const Cats& known;
+    const Pedigree& pedigree;
+    const Coefficients& coefficients;
+
+    // 返回第一步的全七亲本。只有原配对与下一步的 COI 都可信时才能认定。
+    std::optional<CatId> WashSource(CatId half, CatId partner, double next) const {
+        const auto row = pedigree.find(half);
+        if (row == pedigree.end() || !row->second->parent_a_id || !row->second->parent_b_id ||
+            row->second->inbreeding_coefficient != 0.0 || !known.contains(partner) ||
+            CountSevens(*known.at(partner)) != 7 || half == partner ||
+            ParentOf(pedigree, partner, half) || ParentOf(pedigree, half, partner) ||
+            !std::isfinite(next) || next < 0 || next > CATMOD_TRANSITION_COI) return {};
+        const auto a = *row->second->parent_a_id;
+        const auto b = *row->second->parent_b_id;
+        for (const auto& [stray, source] : {std::pair{a, b}, std::pair{b, a}}) {
+            if (stray == source || !IsStrayLine(pedigree, stray) || !known.contains(source) ||
+                CountSevens(*known.at(source)) != 7) continue;
+            const auto old = coefficients.find(std::minmax(source, partner));
+            if (old != coefficients.end() && std::isfinite(old->second) && old->second <= 1.0 &&
+                old->second > next && next <= old->second / 2.0 + 1e-8) return source;
+        }
+        return {};
     }
-    const auto a = *entry->second->parent_a_id;
-    const auto b = *entry->second->parent_b_id;
-    for (const auto& [stray, lineage] : {std::pair{a, b}, std::pair{b, a}}) {
-        if (!IsStrayLine(pedigree, stray)) continue;
-        const auto old = coefficients.find(std::minmax(lineage, partner.id));
-        if (old != coefficients.end() && std::isfinite(old->second) && old->second > next_coi &&
-            next_coi <= old->second / 2.0 + 1e-8) return true;
+
+    // 用已出生的全七后代确认一轮成功，不把预览、搬猫或重复点击算成进度。
+    std::optional<CatId> CompletedSource(CatId id) const {
+        const auto child = pedigree.find(id);
+        if (!known.contains(id) || CountSevens(*known.at(id)) != 7 || child == pedigree.end() ||
+            !child->second->parent_a_id || !child->second->parent_b_id ||
+            !child->second->inbreeding_coefficient) return {};
+        const auto a = *child->second->parent_a_id;
+        const auto b = *child->second->parent_b_id;
+        const double coi = *child->second->inbreeding_coefficient;
+        if (const auto source = WashSource(a, b, coi)) return source;
+        return WashSource(b, a, coi);
     }
-    return false;
+};
+
+inline bool SeniorSoon(const CatSnapshot& cat) {
+    return cat.age_days && *cat.age_days >= CATMOD_SUCCESSION_AGE;
 }
 
-/** 根据当前族谱重建种子期、核心生产和单边洗血，排序不依赖搬猫顺序。 */
+inline bool Urgent(const CatSnapshot& cat) {
+    const auto cha = cat.genetic_stats.values[static_cast<std::size_t>(snapshot::Stat::Charisma)];
+    return SeniorSoon(cat) || cha == 5;
+}
+
+enum class Backcross { None, Seed, Rescue };
+
+// 只允许能增加重叠的种子回交，或已核实洗血组合的紧急 7+5 → 7+6 升级。
+inline Backcross BackcrossKind(const BreedingHistory& history, const CatSnapshot& parent,
+                               const CatSnapshot& child) {
+    const auto& row = *history.pedigree.at(child.id);
+    if (!row.parent_a_id || !row.parent_b_id || !row.inbreeding_coefficient) return Backcross::None;
+    const auto other_id = *row.parent_a_id == parent.id ? *row.parent_b_id : *row.parent_a_id;
+    if (other_id == parent.id || !history.known.contains(other_id)) return Backcross::None;
+    const auto& other = *history.known.at(other_id);
+    if (CountSevens(parent) == 7) {
+        if (CountSevens(child) == 6 && CountSevens(other) == 5 &&
+            (Urgent(parent) || Urgent(other)) &&
+            history.WashSource(other.id, parent.id, *row.inbreeding_coefficient)) {
+            return Backcross::Rescue;
+        }
+        return Backcross::None;
+    }
+    int gained = 0;
+    bool adds_stat = false;
+    for (std::size_t i = 0; i < snapshot::kStatCount; ++i) {
+        const auto a = parent.genetic_stats.values[i];
+        const auto b = other.genetic_stats.values[i];
+        const auto c = child.genetic_stats.values[i];
+        if (!a || !b || !c) return Backcross::None;
+        if (*a == 7) gained += (*c == 7) - (*b == 7);
+        if (*a != 7 && *c == 7) adds_stat = true;
+    }
+    return gained > 0 && adds_stat ? Backcross::Seed : Backcross::None;
+}
+
+inline auto SeedKey(const Pair& pair, const Cats& cats) {
+    const auto& a = *cats.at(pair.cat_a_id);
+    const auto& b = *cats.at(pair.cat_b_id);
+    return std::tuple{pair.covered_seven_stats, pair.jointly_stable_seven_stats,
+        std::abs(CountSevens(a) - CountSevens(b)), -*KnownCoi(pair), pair.trait_score,
+        pair.score, -std::min(a.id, b.id), -std::max(a.id, b.id)};
+}
+
+/** 按当前快照重建培养进度，不在存档之外保留跨档状态。 */
 inline BreedingAssignments SelectBreeders(
     std::span<const Pair> pairs, const Cats& cats, const Pedigree& pedigree,
-    const Coefficients& coefficients, BreedingRooms rooms) {
+    const Coefficients& coefficients, BreedingRooms rooms, const Cats* all_cats = nullptr) {
     BreedingAssignments result;
-    using Key = std::tuple<int, int, int, double, double, double, CatId, CatId>;
-    Key core_key{}, wash_key{}, seed_key{}, screening_key{};
-    const auto adults = [&](const Pair& pair) {
-        return pair.eligible && cats.contains(pair.cat_a_id) && cats.contains(pair.cat_b_id) &&
-            !ParentOf(pedigree, pair.cat_a_id, pair.cat_b_id) &&
-            !ParentOf(pedigree, pair.cat_b_id, pair.cat_a_id);
+    const BreedingHistory history{all_cats ? *all_cats : cats, pedigree, coefficients};
+    const auto eligible = [&](const Pair& p) {
+        const auto coi = KnownCoi(p);
+        return p.eligible && p.cat_a_id != p.cat_b_id && cats.contains(p.cat_a_id) &&
+            cats.contains(p.cat_b_id) && coi && *coi <= CATMOD_TRANSITION_COI;
     };
-    for (const auto& pair : pairs) {
-        if (!rooms.core) break;
-        const auto coi = KnownCoi(pair);
-        if (!coi || *coi > CATMOD_STABLE_COI || !adults(pair)) continue;
-        const auto& a = *cats.at(pair.cat_a_id);
-        const auto& b = *cats.at(pair.cat_b_id);
-        if (CountSevens(a) != 7 || CountSevens(b) != 7) continue;
-        const Key key{0, 0, 0, -*coi, pair.trait_score, pair.score, -a.id, -b.id};
-        if (!result.core || key > core_key) {
-            result.core = &pair;
-            core_key = key;
+    const auto related = [&](const Pair& p) {
+        return ParentOf(pedigree, p.cat_a_id, p.cat_b_id) ||
+               ParentOf(pedigree, p.cat_b_id, p.cat_a_id);
+    };
+    // 高龄时让年轻合格组合接班。无替代者时保留健康且仍可繁殖的原配。
+    const auto core_key = [&](const Pair& p) {
+        const auto& a = *cats.at(p.cat_a_id);
+        const auto& b = *cats.at(p.cat_b_id);
+        const bool current = a.room_id == CATMOD_CORE_ROOM && b.room_id == CATMOD_CORE_ROOM;
+        return std::tuple{-int(SeniorSoon(a)) - int(SeniorSoon(b)), -*KnownCoi(p), current,
+            p.trait_score, p.score, -std::min(a.id, b.id), -std::max(a.id, b.id)};
+    };
+    if (rooms.core) {
+        for (const auto& p : pairs) {
+            if (!eligible(p) || *KnownCoi(p) > CATMOD_STABLE_COI || related(p) ||
+                CountSevens(*cats.at(p.cat_a_id)) != 7 || CountSevens(*cats.at(p.cat_b_id)) != 7) continue;
+            if (!result.core || core_key(p) > core_key(*result.core)) result.core = &p;
         }
     }
     result.stable_core = result.core != nullptr;
 
-    for (const auto& pair : pairs) {
-        if (!rooms.wash) break;
-        const auto coi = KnownCoi(pair);
-        if (!coi || *coi > CATMOD_TRANSITION_COI || !adults(pair)) continue;
-        if (result.core && std::minmax(pair.cat_a_id, pair.cat_b_id) ==
-            std::minmax(result.core->cat_a_id, result.core->cat_b_id)) continue;
-        const auto& a = *cats.at(pair.cat_a_id);
-        const auto& b = *cats.at(pair.cat_b_id);
-        const int sevens_a = CountSevens(a);
-        const int sevens_b = CountSevens(b);
-        const bool new_blood = *coi == 0.0 &&
-            ((sevens_a == 7 && IsStrayLine(pedigree, b.id)) ||
-             (sevens_b == 7 && IsStrayLine(pedigree, a.id)));
-        const bool finish = IsWashFinisher(pedigree, coefficients, a, b, *coi) ||
-            IsWashFinisher(pedigree, coefficients, b, a, *coi);
-        if (!finish && (!new_blood || SharesCat(pair, result.core))) continue;
-        const Key key{finish ? 2 : 1, pair.covered_seven_stats == 7,
-            std::min(sevens_a, sevens_b), -*coi, pair.trait_score, pair.score, -a.id, -b.id};
-        if (!result.wash || key > wash_key) {
-            result.wash = &pair;
-            result.wash_step = finish ? 2 : 1;
-            wash_key = key;
-        }
+    // 已经产出全七的半血组合让位给下一轮，避免反复占用 A 房。
+    std::set<std::pair<CatId, CatId>> completed;
+    std::unordered_set<CatId> round_two, finished_sources;
+    for (const auto& [id, cat] : history.known) {
+        if (cat->life_stage == snapshot::LifeStage::Dead) continue;
+        const auto source = history.CompletedSource(id);
+        if (!source) continue;
+        const auto& row = *pedigree.at(id);
+        const auto a = *row.parent_a_id;
+        const auto b = *row.parent_b_id;
+        completed.emplace(std::minmax(a, b));
+        // 同一条路线已经完成，不再重复第一步。其他野猫和种猫组合仍可培养继任者。
+        const auto half = history.WashSource(a, b, *row.inbreeding_coefficient) ? a : b;
+        const auto& parents = *pedigree.at(half);
+        completed.emplace(std::minmax(*parents.parent_a_id, *parents.parent_b_id));
+        finished_sources.insert(*source);
+        if (*row.inbreeding_coefficient > CATMOD_WASH_TARGET && !history.CompletedSource(*source))
+            round_two.insert(id);
     }
-    if (result.wash && SharesCat(*result.wash, result.core)) {
-        result.core = nullptr;
-        result.stable_core = false;
-    }
-
-    if (!result.stable_core) {
-        // 无稳定核心配对时，两个房间可同时推进互补属性。
-        for (const auto& pair : pairs) {
-            if (!rooms.core) break;
-            const auto coi = KnownCoi(pair);
-            if (!coi || *coi > CATMOD_STABLE_COI || !adults(pair) || SharesCat(pair, result.wash)) continue;
-            const Key key{static_cast<int>(pair.covered_seven_stats),
-                static_cast<int>(pair.jointly_stable_seven_stats), 0, -*coi,
-                pair.trait_score, pair.score, -pair.cat_a_id, -pair.cat_b_id};
-            if (!result.core || key > seed_key) {
-                seed_key = key;
-                result.core = &pair;
+    for (const auto id : finished_sources) round_two.erase(id);
+    using WashKey = std::tuple<int, int, double, double, double, CatId, CatId>;
+    WashKey wash_key{};
+    const auto consider = [&](const Pair& p, int round, int step, bool rescue) {
+        const auto& a = *cats.at(p.cat_a_id);
+        const auto& b = *cats.at(p.cat_b_id);
+        const int priority = round * 3 + (rescue ? 3 : step);
+        const WashKey key{priority, std::min(CountSevens(a), CountSevens(b)),
+            -*KnownCoi(p), p.trait_score, p.score, -std::min(a.id, b.id), -std::max(a.id, b.id)};
+        if (result.wash && key <= wash_key) return;
+        wash_key = key;
+        result.wash = &p;
+        result.wash_step = step;
+        result.wash_round = round;
+        result.backcross = rescue;
+    };
+    if (rooms.wash) {
+        for (const auto& p : pairs) {
+            if (!eligible(p) || SharesCat(p, result.core) ||
+                completed.contains(std::minmax(p.cat_a_id, p.cat_b_id))) continue;
+            const auto& a = *cats.at(p.cat_a_id);
+            const auto& b = *cats.at(p.cat_b_id);
+            if (CountSevens(a) == 7 && CountSevens(b) == 7) continue;
+            if (related(p)) {
+                const bool a_parent = ParentOf(pedigree, a.id, b.id);
+                const auto& parent = a_parent ? a : b;
+                const auto& child = a_parent ? b : a;
+                if (BackcrossKind(history, parent, child) == Backcross::Rescue) {
+                    const auto& row = *pedigree.at(child.id);
+                    const auto half = *row.parent_a_id == parent.id ? *row.parent_b_id : *row.parent_a_id;
+                    const auto source = history.WashSource(half, parent.id, *row.inbreeding_coefficient);
+                    if (source && !completed.contains(std::minmax(half, parent.id)))
+                        consider(p, round_two.contains(*source) ? 2 : 1, 2, true);
+                }
+                continue;
             }
-        }
-        if (rooms.wash && !result.wash) {
-            for (const auto& pair : pairs) {
-                const auto coi = KnownCoi(pair);
-                if (!coi || *coi > CATMOD_TRANSITION_COI || !pair.eligible ||
-                    !cats.contains(pair.cat_a_id) || !cats.contains(pair.cat_b_id) ||
-                    SharesCat(pair, result.core)) continue;
-                const Key key{static_cast<int>(pair.covered_seven_stats),
-                    static_cast<int>(pair.jointly_stable_seven_stats), 0, -*coi,
-                    pair.trait_score, pair.score, -pair.cat_a_id, -pair.cat_b_id};
-                if (!result.wash || key > wash_key) {
-                    result.wash = &pair;
-                    wash_key = key;
+            const double next = *KnownCoi(p);
+            for (const auto& [half, partner] : {std::pair{a.id, b.id}, std::pair{b.id, a.id}}) {
+                if (const auto source = history.WashSource(half, partner, next)) {
+                    consider(p, round_two.contains(*source) ? 2 : 1, 2, false);
+                } else if (next == 0.0 && CountSevens(*cats.at(partner)) == 7 &&
+                           IsStrayLine(pedigree, half)) {
+                    consider(p, round_two.contains(partner) ? 2 : 1, 1, false);
                 }
             }
         }
     }
-    if (rooms.prescreen) {
-        for (const auto& pair : pairs) {
-            if (!adults(pair) || KnownCoi(pair) != 0.0 || SharesCat(pair, result.core) ||
-                SharesCat(pair, result.wash) || !IsFounder(pedigree, pair.cat_a_id) ||
-                !IsFounder(pedigree, pair.cat_b_id)) continue;
-            const Key key{static_cast<int>(pair.covered_seven_stats),
-                static_cast<int>(pair.jointly_stable_seven_stats), 0,
-                0.0, pair.trait_score, pair.score, -pair.cat_a_id, -pair.cat_b_id};
-            if (!result.prescreen || key > screening_key) {
-                result.prescreen = &pair;
-                screening_key = key;
+
+    if (!result.stable_core) {
+        // 两房联合选种。按可配对数判断避开 B 的两只猫后 A 是否还有选择。
+        std::vector<const Pair*> seed_a, seed_b;
+        std::unordered_map<CatId, int> degree;
+        for (const auto& p : pairs) {
+            if (!eligible(p) || SharesCat(p, result.wash) || !p.covered_seven_stats ||
+                completed.contains(std::minmax(p.cat_a_id, p.cat_b_id))) continue;
+            const auto& a = *cats.at(p.cat_a_id);
+            const auto& b = *cats.at(p.cat_b_id);
+            if (CountSevens(a) == 7 && CountSevens(b) == 7) continue;
+            if (related(p)) {
+                if (!rooms.wash || result.wash) continue;
+                const bool direct = ParentOf(pedigree, a.id, b.id);
+                if (BackcrossKind(history, direct ? a : b, direct ? b : a) != Backcross::Seed) continue;
+            } else if (rooms.core && *KnownCoi(p) <= CATMOD_STABLE_COI) {
+                seed_b.push_back(&p);
             }
+            if (rooms.wash && !result.wash) {
+                seed_a.push_back(&p);
+                ++degree[a.id];
+                ++degree[b.id];
+            }
+        }
+        const auto key_b = [&](const Pair& p) {
+            // 上游为每个无序猫对仅生成一条记录，B 本身若在 A 中会被扣两次。
+            const bool parallel = !seed_a.empty() &&
+                static_cast<int>(seed_a.size()) + 1 > degree[p.cat_a_id] + degree[p.cat_b_id];
+            return std::tuple{p.covered_seven_stats == 7, parallel, SeedKey(p, cats)};
+        };
+        for (const auto* p : seed_b) {
+            if (!result.core || key_b(*p) > key_b(*result.core)) result.core = p;
+        }
+        for (const auto* p : seed_a) {
+            if (SharesCat(*p, result.core)) continue;
+            if (!result.wash || SeedKey(*p, cats) > SeedKey(*result.wash, cats)) result.wash = p;
+        }
+        if (result.wash && !result.wash_step) result.backcross = related(*result.wash);
+    }
+    if (rooms.prescreen) {
+        for (const auto& p : pairs) {
+            if (!eligible(p) || KnownCoi(p) != 0.0 || SharesCat(p, result.core) ||
+                SharesCat(p, result.wash) || !IsFounder(pedigree, p.cat_a_id) ||
+                !IsFounder(pedigree, p.cat_b_id)) continue;
+            if (!result.prescreen || SeedKey(p, cats) > SeedKey(*result.prescreen, cats))
+                result.prescreen = &p;
         }
     }
     return result;
@@ -207,7 +325,7 @@ inline BreedingAssignments SelectBreeders(
 inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pair> pairs) {
     RoomPlan plan;
     plan.source_snapshot_id = input.snapshot.snapshot_id;
-    plan.algorithm_version = "catmod-five-room-v1";
+    plan.algorithm_version = "catmod-five-room-v2";
     const auto validation = ValidateInput(input);
     plan.validation_errors = validation.errors;
     plan.limitations = validation.limitations;
@@ -257,7 +375,7 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
         return plan;
     }
 
-    Cats breeders;
+    Cats breeders, known;
     Pedigree pedigree;
     Coefficients coefficients;
     std::unordered_map<CatId, std::string> destinations;
@@ -268,6 +386,7 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
         coefficients.emplace(std::minmax(row.cat_a_id, row.cat_b_id), row.coefficient);
 
     for (const auto& cat : input.snapshot.cats) {
+        known.emplace(cat.id, &cat);
         const auto policy = std::ranges::find(input.protections, cat.id, &protection::ProtectionDecision::cat_id);
         const bool can_move = policy->move_allowed && policy->automatically_managed &&
             !policy->fail_closed && !cat.in_adventure_box && cat.life_stage != snapshot::LifeStage::Dead &&
@@ -305,7 +424,7 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
     };
     const BreedingRooms available{can_pair(CATMOD_CORE_ROOM), can_pair(CATMOD_WASH_ROOM),
         appeal < CATMOD_SKIP_STRAY_APPEAL && can_pair(CATMOD_STRAY_ROOM)};
-    const auto selected = SelectBreeders(pairs, breeders, pedigree, coefficients, available);
+    const auto selected = SelectBreeders(pairs, breeders, pedigree, coefficients, available, &known);
     const auto place_pair = [&](const Pair* pair, const char* room) {
         if (!pair) return;
         destinations.emplace(pair->cat_a_id, room);
@@ -315,8 +434,12 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
     place_pair(selected.core, CATMOD_CORE_ROOM);
     place_pair(selected.wash, CATMOD_WASH_ROOM);
     place_pair(selected.prescreen, CATMOD_STRAY_ROOM);
+    if (selected.wash_round == 2) plan.warnings.push_back("首轮全七后代近交仍偏高，继续第二轮洗血");
+    if (selected.backcross) plan.warnings.push_back(selected.wash_step
+        ? "洗血房：魅力或年龄触发一次应急回交，后代需重新评估近交"
+        : "种子期：回交增加重叠属性");
     if (selected.wash_step == 1) plan.warnings.push_back("洗血房：引入无关的新血种猫");
-    if (selected.wash_step == 2) plan.warnings.push_back("洗血房：半血后代与另一侧全七种猫配对");
+    if (selected.wash_step == 2 && !selected.backcross) plan.warnings.push_back("洗血房：半血后代与另一侧全七种猫配对");
     if (selected.wash_step == 0 && !selected.stable_core)
         plan.warnings.push_back("种子期：优先用互补基础属性积累全七");
 

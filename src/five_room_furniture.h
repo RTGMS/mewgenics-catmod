@@ -5,7 +5,7 @@ static struct {
     uint64_t generation;
     unsigned index, applied, missing_suppression;
     int shortfalls;
-    int active, phase;
+    int active, phase, cancel_after_verify;
     ULONGLONG tick, status_until;
 } catmod_furniture;
 static int catmod_f8_down, catmod_escape_down;
@@ -89,6 +89,10 @@ static void catmod_furniture_tick(void* ui) {
             return;
         }
         ++catmod_furniture.applied;
+        if (catmod_furniture.cancel_after_verify) {
+            catmod_furniture_finish("五房整理已取消，当前房间已复查，已完成的房间保留。");
+            return;
+        }
         ++catmod_furniture.index;
         catmod_furniture.phase = 0;
     }
@@ -155,7 +159,12 @@ static int catmod_furniture_input(int type, void* event, int live) {
             if (!live) return 0;
             if (catmod_furniture.active) {
                 *down = 1;
-                catmod_furniture_finish("五房整理已取消；已完成的房间保留。");
+                // 已提交给游戏的布局必须等刷新后复查。取消只阻止下一间启动。
+                if (catmod_furniture.phase == 2) {
+                    catmod_furniture.cancel_after_verify = 1;
+                } else {
+                    catmod_furniture_finish("五房整理已取消，已完成的房间保留。");
+                }
                 return 1;
             }
             if (key == 65 && !ui_state.modal && !plan_worker && !refresh_pending) {
@@ -184,7 +193,9 @@ static void catmod_furniture_status(double x, double y, double scale) {
         return;
     }
     char message[180];
-    if (catmod_furniture.active) {
+    if (catmod_furniture.cancel_after_verify && catmod_furniture.active) {
+        snprintf(message, sizeof(message), "等待当前房间复查后停止");
+    } else if (catmod_furniture.active) {
         snprintf(message, sizeof(message), "正在整理家具 %u／%u · Esc 取消",
             catmod_furniture.applied, (unsigned)CATMOD_PROFILE_COUNT);
     } else {

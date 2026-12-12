@@ -14,6 +14,9 @@
 #define CATMOD_SKIP_STRAY_APPEAL 75.0
 #define CATMOD_STABLE_COI 0.20
 #define CATMOD_TRANSITION_COI 0.4375
+#define CATMOD_WASH_TARGET 0.15
+/* 快照仅提供年龄。按报告约 25 天寿命预留至少 5 天接班时间。 */
+#define CATMOD_SUCCESSION_AGE 20
 #define CATMOD_BREED_SUPPRESSION 0.99
 
 /* 每只猫占用一点舒适度。两只种猫住进去后仍需大于零。 */

@@ -112,10 +112,32 @@ def build_cattery_with_cmake(cattery, cmake):
                     "--target", "AutoCattery", "--parallel"], check=True)
 
 
+def test_native(sources_root, zig):
+    """在与发布版一致的上游代码上执行策略、求解器和取消流程测试。"""
+    cattery = sources_root / "AutoCattery"
+    furniture = sources_root / "MewgenicsMods/mods/auto-furniture"
+    tests = ROOT / "tests"
+    with tempfile.TemporaryDirectory(prefix="catmod-tests-") as directory:
+        for name in ("five_room_furniture_test", "five_room_furniture_flow_test"):
+            exe = Path(directory) / f"{name}.exe"
+            subprocess.run([zig, "cc", "-O1", "-UNDEBUG", "-I", furniture,
+                            tests / f"{name}.c", "-o", exe], check=True)
+            subprocess.run([exe], check=True)
+        exe = Path(directory) / "five_room_policy_test.exe"
+        subprocess.run([zig, "c++", "-std=c++20", "-O1", "-UNDEBUG",
+                        "-I", cattery / "include", "-I", cattery / "src/workflow",
+                        tests / "five_room_policy_test.cpp", cattery / "src/snapshot/domain.cpp",
+                        cattery / "src/room_planning/validator.cpp", cattery / "src/protection/policy.cpp",
+                        "-o", exe], check=True)
+        subprocess.run([exe], check=True)
+    print("五房策略、家具求解和家具流程测试通过")
+
+
 def assemble(options, sources_root):
     """编译原生 Mod 与匹配的界面资源，保留各自的加载目录。"""
     cattery = sources_root / "AutoCattery"
     furniture = sources_root / "MewgenicsMods/mods/auto-furniture"
+    test_native(sources_root, options.zig)
     if options.zig_cattery:
         build_cattery_with_zig(cattery, options.zig)
     else:
@@ -145,7 +167,7 @@ def package(sources_root, output):
         "licenses/AutoCattery-THIRD_PARTY_NOTICES.md": cattery / "THIRD_PARTY_NOTICES.md",
     }
     for file in (cattery / "config").glob("*.json"):
-        if file.name != "protection.json":
+        if file.name.casefold() not in {"protection.json", "user_config.json"}:
             payload[f"{runtime}/AutoCattery/config/{file.name}"] = file
     for name in ("localization", "data/text", "swfs"):
         for file in (cattery / "assets" / name).iterdir():
@@ -157,12 +179,25 @@ def package(sources_root, output):
             relative = file.relative_to(furniture / "build/data-mod").as_posix()
             payload[f"{data}/AutoFurniture/{relative}"] = file
 
+    # 不能仅检查遍历到的文件，整个目录缺失时 rglob 会返回空集合。
+    required = (
+        f"{runtime}/AutoCattery/config/default_config.json",
+        f"{runtime}/AutoCattery/localization/strings.json",
+        f"{data}/AutoCattery/swfs/swflist.gon.append",
+        f"{data}/AutoFurniture/swfs/auto_furniture.swf",
+        f"{data}/AutoFurniture/swfs/swflist.gon.append",
+    )
+    for name in required:
+        if name not in payload:
+            raise ValueError(f"构建产物缺失：{name}")
     for name, file in payload.items():
-        if not file.is_file():
+        if not file.is_file() or file.stat().st_size == 0:
             raise ValueError(f"构建产物缺失：{name}")
     manifest = f"{data}/AutoFurniture/description.json"
     description = {"title": "Auto Furniture - CatMod", "author": "anitosq / chenwenjia",
                    "version": FURNITURE_VERSION, "description": "家具模式按 F8 整理五房。"}
+    # 安装元数据由本项目生成，避免上游同名文件形成重复 ZIP 条目。
+    payload.pop(manifest, None)
     names = sorted([*payload, manifest])
     output.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output, "x", compression=ZIP_DEFLATED) as archive:

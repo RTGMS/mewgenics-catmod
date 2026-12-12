@@ -170,7 +170,26 @@ int main(void) {
     key(768, 65);
     key(769, 65);
     tick();
+    // 提交后取消：必须复查，失败时仍然撤销，成功时不开始下一间。
+    for (int fail = 0; fail <= 1; ++fail) {
+        complete_search(1);
+        tick();
+        assert(refresh_pending);
+        key(768, 41);
+        key(769, 41);
+        tick();
+        assert(catmod_furniture.active && catmod_profile && !plan_worker);
+        suppression[CM_CORE] = fail;
+        refresh_pending = 0;
+        tick();
+        assert(!catmod_furniture.active && !plan_worker && !catmod_profile);
+        assert(rolled_back == 1 + fail);
+        assert(strstr(ui_status, fail ? "复查失败" : "已取消"));
+        key(768, 65);
+        key(769, 65);
+        tick();
+    }
     ui_state.generation++;
     tick();
-    assert(!catmod_furniture.active && plan_cancel && applied == CATMOD_PROFILE_COUNT * 2 + 1);
+    assert(!catmod_furniture.active && plan_cancel && applied == CATMOD_PROFILE_COUNT * 2 + 3);
 }

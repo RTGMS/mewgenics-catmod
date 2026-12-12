@@ -24,6 +24,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: 测试安装包完整性检查
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v
+
       - name: 下载并校验 Zig 0.15.2
         shell: pwsh
         run: |
