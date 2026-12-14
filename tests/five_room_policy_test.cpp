@@ -63,7 +63,7 @@ void TestRoomPlan() {
     for (const auto* name : {CATMOD_WASH_ROOM, CATMOD_CORE_ROOM, CATMOD_COMBAT_ROOM,
                             CATMOD_STRAY_ROOM, CATMOD_MUTATION_ROOM}) {
         snapshot::RoomAttributes attributes;
-        attributes.comfort = 4;
+        attributes.comfort = CATMOD_COMFORT_FLOOR;
         attributes.stimulation = 35;
         attributes.health = 1;
         attributes.appeal = 5;
@@ -103,8 +103,8 @@ void TestRoomPlan() {
         assert(parked != plan.moves.end() && parked->to_room == CATMOD_MUTATION_ROOM);
         if (mutation_room_suppression == 0) assert(parked == std::prev(plan.moves.end()));
     }
-    house.rooms[1].attributes->comfort = CATMOD_PAIR_OCCUPANCY;
-    house.rooms[0].attributes->comfort = CATMOD_PAIR_OCCUPANCY;
+    house.rooms[1].attributes->comfort = CATMOD_COMFORT_FLOOR - 1;
+    house.rooms[0].attributes->comfort = CATMOD_COMFORT_FLOOR - 1;
     house.rooms[2].attributes->appeal = CATMOD_SKIP_STRAY_APPEAL;
     plan = PlanFiveRooms(input, pairs);
     assert(!plan.move_execution_allowed && plan.moves.empty() && !plan.validation_errors.empty());

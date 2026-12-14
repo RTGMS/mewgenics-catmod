@@ -2,8 +2,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "five_room_furniture_profile.h"
 #include "solver.h"
+#include "five_room_furniture_profile.h"
 
 typedef unsigned char byte;
 typedef unsigned long long ULONGLONG;
@@ -22,9 +22,23 @@ static AFSearch search;
 static byte* plan_room;
 static double actual[CATMOD_PROFILE_COUNT][AF_STATS], suppression[CATMOD_PROFILE_COUNT];
 static int plan_worker, plan_cancel, plan_ready, refresh_pending, undo_ready;
+static int include_utilities, catmod_mode, catmod_skip;
+static int simulate_moves;
+static unsigned fill_count;
+static int loose_comfort_items;
 static int applied, rolled_back, live = 1;
 static ULONGLONG clock_ms;
 static char ui_status[180];
+static struct { const char* name; const char* room; } current[] = {
+    {CATMOD_FOOD_BOX, CATMOD_STRAY_ROOM}, {"chair", ""}, {CATMOD_FOOD_BOX, CATMOD_CORE_ROOM}
+};
+
+/** 模拟整理完成后读取游戏库存。 */
+static int capture(void* items, unsigned* n, void** inventory) {
+    assert(items == current && inventory);
+    *n = sizeof(current) / sizeof(current[0]);
+    return 1;
+}
 
 static ULONGLONG GetTickCount64(void) { return clock_ms; }
 static void InterlockedExchange(int* target, int value) { *target = value; }
@@ -48,17 +62,39 @@ static int room_stats(byte* room, double stats[AF_STATS]) {
     }
     return 0;
 }
+static void catmod_room_settings(AFProblem* layout, const AFLayout* initial);
+
 static void preview(void* ui, const char* room, unsigned stats, unsigned targets,
                     const double minimum[AF_STATS], unsigned caps, const double maximum[AF_STATS]) {
     assert(ui == ui_state.owner && !strcmp(room, catmod_profile->room));
+    assert(include_utilities);
     plan_room = room_data[catmod_profile - catmod_profiles];
     problem.selected = stats;
     problem.targets = targets;
     problem.caps = caps;
     memcpy(problem.minimum, minimum, sizeof(problem.minimum));
     memcpy(problem.maximum, maximum, sizeof(problem.maximum));
-    plan_worker = 1;
+    const AFLayout initial = {0};
+    problem.count = loose_comfort_items;
+    for (int i = 0; i < problem.count; ++i) problem.shape[i].stats[CM_COMFORT] = 2;
+    catmod_room_settings(&problem, &initial);
     plan_cancel = plan_ready = 0;
+    if (catmod_mode == CM_RELEASE) {
+        catmod_skip = !simulate_moves || catmod_profile != &catmod_profiles[CM_WASH];
+        plan_ready = !catmod_skip;
+        return;
+    }
+    if (catmod_mode == CM_TOP_UP) {
+        if (!simulate_moves) {
+            catmod_skip = 1;
+            return;
+        }
+        // 补位顺序必须让右房先于培育房使用阁楼装不下的箱子。
+        static const unsigned expected[] = {CM_STRAY, CM_COMBAT, CM_MUTATION_ROOM, CM_WASH, CM_CORE};
+        assert(fill_count < CATMOD_PROFILE_COUNT && catmod_profile == &catmod_profiles[expected[fill_count]]);
+        ++fill_count;
+    }
+    plan_worker = 1;
 }
 static void apply_plan(void* ui) {
     assert(ui == ui_state.owner && plan_ready);
@@ -96,8 +132,12 @@ static void key(int type, int value) {
 
 /** 保持游戏 UI 帧推进，搜索在单独测试步骤完成。 */
 static void tick(void) {
-    clock_ms += 16;
-    catmod_furniture_tick(ui_state.owner);
+    for (int i = 0; i < 16; ++i) {
+        clock_ms += 16;
+        catmod_furniture_tick(ui_state.owner);
+        if (!catmod_furniture.active || catmod_furniture.phase || plan_worker || refresh_pending) return;
+    }
+    assert(0 && "房间阶段未推进");
 }
 
 /** 返回已达到数值目标的布局，或模拟禁育家具不存在。 */
@@ -125,6 +165,7 @@ int main(void) {
     key(769, 65);
     tick();
     for (int i = 0; i < CATMOD_PROFILE_COUNT; ++i) {
+        assert(!include_utilities);
         complete_search(1);
         tick();
         assert(refresh_pending && applied == i + 1);
@@ -132,8 +173,10 @@ int main(void) {
         tick();
     }
     assert(!catmod_furniture.active && catmod_profile == NULL && applied == CATMOD_PROFILE_COUNT);
-    assert(!strstr(ui_status, "未达标"));
+    assert(!strstr(ui_status, "未达标") && !strstr(ui_status, "食物箱"));
+    current[2].room = "";
 
+    include_utilities = 1;
     key(768, 65);
     key(769, 65);
     tick();
@@ -145,7 +188,9 @@ int main(void) {
         tick();
     }
     assert(!catmod_furniture.active && applied == CATMOD_PROFILE_COUNT * 2);
+    assert(strstr(ui_status, "1 个食物箱未放置"));
     assert(strstr(ui_status, "E 房缺禁育") && strstr(ui_status, "未达标"));
+    assert(include_utilities);
 
     key(768, 65);
     tick();
@@ -192,4 +237,55 @@ int main(void) {
     ui_state.generation++;
     tick();
     assert(!catmod_furniture.active && plan_cancel && applied == CATMOD_PROFILE_COUNT * 2 + 3);
+
+    // A 已有 4 点舒适，B 首轮只能用到 8，回到 B 时解除额度并复查最终结果。
+    plan_worker = 0;
+    loose_comfort_items = 6;
+    actual[CM_WASH][CM_COMFORT] = 4;
+    key(768, 65);
+    key(769, 65);
+    tick();
+    const unsigned order[] = {CM_CORE, CM_WASH, CM_CORE, CM_COMBAT, CM_MUTATION_ROOM, CM_STRAY};
+    for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); ++i) {
+        assert(catmod_profile == &catmod_profiles[order[i]]);
+        assert(!!(problem.caps & CM_BIT(CM_COMFORT)) == (i == 0));
+        if (i == 0) {
+            assert(problem.minimum[CM_COMFORT] == 8);
+            assert(problem.maximum[CM_COMFORT] > 8 && problem.maximum[CM_COMFORT] < 9);
+        } else if (i <= 2) {
+            assert(problem.minimum[CM_COMFORT] == 10);
+        }
+        complete_search(1);
+        if (i == 0) search.best.stats[CM_STIMULATION] = 15;
+        tick();
+        refresh_pending = 0;
+        tick();
+    }
+    assert(!catmod_furniture.active && catmod_furniture.applied == CATMOD_PROFILE_COUNT);
+    assert(!catmod_furniture.shortfalls && actual[CM_CORE][CM_COMFORT] == 10);
+
+    // A 回收一次，优化五间，补位只提交有新增家具的那一间。
+    const int previous = applied;
+    simulate_moves = 1;
+    loose_comfort_items = 0;
+    key(768, 65);
+    key(769, 65);
+    tick();
+    assert(catmod_mode == CM_RELEASE && plan_ready && !plan_worker && !problem.caps);
+    tick();
+    assert(refresh_pending);
+    refresh_pending = 0;
+    tick();
+    for (int i = 0; i < 2 * CATMOD_PROFILE_COUNT; ++i) {
+        assert(catmod_mode == (i < CATMOD_PROFILE_COUNT ? CM_OPTIMIZE : CM_TOP_UP));
+        complete_search(1);
+        search.best.used = catmod_mode == CM_TOP_UP && catmod_furniture.index == CM_COMBAT;
+        tick();
+        if (refresh_pending) {
+            refresh_pending = 0;
+            tick();
+        }
+    }
+    assert(!catmod_furniture.active && fill_count == CATMOD_PROFILE_COUNT);
+    assert(applied == previous + CATMOD_PROFILE_COUNT + 2);
 }

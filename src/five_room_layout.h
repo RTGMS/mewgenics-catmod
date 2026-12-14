@@ -1,12 +1,12 @@
 #ifndef CATMOD_FIVE_ROOM_LAYOUT_H
 #define CATMOD_FIVE_ROOM_LAYOUT_H
 
-/* 两个 DLL 共用报告的房间用途，防止家具和住猫的房号错位。 */
-#define CATMOD_WASH_ROOM "Floor2_Large"
-#define CATMOD_CORE_ROOM "Attic"
-#define CATMOD_COMBAT_ROOM "Floor1_Large"
-#define CATMOD_STRAY_ROOM "Floor1_Small"
-#define CATMOD_MUTATION_ROOM "Floor2_Small"
+/* 两个 DLL 共用 Auto Furniture 的左右映射。二楼的 Small 在左侧。 */
+#define CATMOD_CORE_ROOM "Floor1_Large"
+#define CATMOD_WASH_ROOM "Floor2_Small"
+#define CATMOD_COMBAT_ROOM "Floor1_Small"
+#define CATMOD_MUTATION_ROOM "Floor2_Large"
+#define CATMOD_STRAY_ROOM "Attic"
 
 /* 报告第 7、8 节的培养目标。种子期和过渡配对使用独立上限。 */
 #define CATMOD_CORE_STIMULATION 32.0
@@ -19,7 +19,11 @@
 #define CATMOD_SUCCESSION_AGE 20
 #define CATMOD_BREED_SUPPRESSION 0.99
 
-/* 每只猫占用一点舒适度。两只种猫住进去后仍需大于零。 */
+/* 每间配种房仅安排一对，前四只猫不触发拥挤扣减。 */
 #define CATMOD_PAIR_OCCUPANCY 2
+/* 家具紧缺时，安排配对仍保留的最低舒适度。 */
+#define CATMOD_COMFORT_FLOOR 3.0
+/* A、B 房的家具优化目标，达到后仍继续提升舒适度。 */
+#define CATMOD_BREEDING_COMFORT 10.0
 
 #endif

@@ -62,6 +62,13 @@ def prepare_cattery(root):
     """复用原生搬猫、清便和战斗推荐，替换五房配种规划。"""
     workflow = root / "src/workflow"
     copy_overlays(workflow, ("five_room_layout.h", "five_room_breeding.hpp"))
+    # 与 Auto Furniture 的左右标签一致，二楼 Large 在右侧。
+    labels = root / "src/ui/in_game_preview_model.cpp"
+    for old, new in (('1F Large" : "一楼大房', '1F Left" : "一楼左房'),
+                     ('1F Small" : "一楼小房', '1F Right" : "一楼右房'),
+                     ('2F Small" : "二楼小房', '2F Left" : "二楼左房'),
+                     ('2F Large" : "二楼大房', '2F Right" : "二楼右房')):
+        replace(labels, old, new)
     preview = workflow / "preview_builder.cpp"
     contents = preview.read_text(encoding="utf-8")
     preview.write_text('#include "five_room_breeding.hpp"\n' + contents, encoding="utf-8")
@@ -244,7 +251,7 @@ def prepare_furniture_build(build):
 
 
 def prepare_furniture(root):
-    """扩展 Auto Furniture 的原生布局搜索和事务，添加五房批处理。"""
+    """接入五房属性和批处理界面，原版求解器负责选件、搜索和摆放。"""
     mod = root / "mods/auto-furniture"
     copy_overlays(mod, ("five_room_layout.h", "five_room_furniture_profile.h", "five_room_furniture.h"))
     prepare_furniture_build(mod / "build.py")
@@ -252,10 +259,14 @@ def prepare_furniture(root):
     planner = mod / "planner.h"
     replace(planner, '#include "solver.h"', '#include "solver.h"\n'
             '#include "five_room_furniture_profile.h"\n'
-            'static const CatModFurnitureProfile* catmod_profile;')
+            'static const CatModFurnitureProfile* catmod_profile;\n'
+            '/* 搜索线程只读取启动时记录的批处理阶段。 */\n'
+            'static int catmod_mode, catmod_worker_mode, catmod_skip;\n'
+            'static void catmod_room_settings(AFProblem* layout, const AFLayout* initial);')
     replace(planner, 'static AFProblem problem;',
             '/* 批处理在当前房用闲置数值轴读取真实禁育效果。 */\n'
             'static const char* profile_stat_name(int index) {\n'
+            '    if (catmod_profile == &catmod_profiles[CM_STRAY] && index == CM_APPEAL) return "FoodStorage";\n'
             '    return catmod_profile && catmod_profile->suppression_axis == index\n'
             '        ? "BreedSuppression" : stat_names[index];\n'
             '}\n'
@@ -266,54 +277,40 @@ def prepare_furniture(root):
     replace(planner, '        if(!metadata(item,&shape,&utility)||!read_shape(item,&shape,asset)) {',
             '        if(!metadata(item,&shape,&utility)||!read_shape(item,&shape,asset)) {\n'
             '            if(catmod_profile && !here)continue; /* 无法建模的闲置家具原地保留。 */')
-    replace(planner, '    problem.caps=caps;if(maximum)',
-            '    if(catmod_profile) {\n'
-            '        problem.target_only=1;\n'
-            '        problem.priority_targets=catmod_profile->priority_targets;\n'
-            '        problem.maximize=catmod_profile->maximize;\n'
-            '        if(catmod_profile->prefer_suppression)\n'
-            '            problem.suppression_target=catmod_profile->suppression_axis+1;\n'
-            '    }\n'
-            '    problem.caps=caps;if(maximum)')
+    # F8 让原版补空位流程也尝试普通家具。排除数值轴被禁育替代的家具，防止盲填变异。
+    replace(planner, '    *utility=0;int effects=0;', '    *utility=catmod_profile!=NULL;int effects=0;')
+    replace(planner, '        else if(value!=0)*utility=1;',
+            '        else if(value!=0 && !catmod_profile)*utility=1;\n'
+            '        else if(value!=0 && !strcmp(name,stat_names[catmod_profile->suppression_axis]))*utility=0;')
 
-    # 禁育、舒适健康和刺激分别比较，避免大数值刺激缺口压过适住性。
-    solver = mod / "solver.h"
-    replace(solver, '    unsigned selected,targets,caps;',
-            '    unsigned selected,targets,caps,priority_targets,maximize;\n'
-            '    int target_only,suppression_target;')
-    replace(solver, '/* Caps, minimum targets, selected stats, then unselected stats. */',
-            '/* 比较指定目标的缺口，先比较最大的缺口。 */\n'
-            'static int af_compare_targets(const AFProblem* p,const double a[AF_STATS],'
-            'const double b[AF_STATS],unsigned targets) {\n'
-            '    double av[AF_STATS],bv[AF_STATS];int n=0;\n'
-            '    for(int i=0;i<AF_STATS;i++)if(targets&(1u<<i)) {\n'
-            '        av[n]=fmax(0,p->minimum[i]-a[i]);bv[n++]=fmax(0,p->minimum[i]-b[i]);\n'
+    # 五房模式下留出食物箱，阁楼摆完后再开放给其他房间。
+    replace(planner, '        if(!here&&item->room[0])continue;',
+            '        if(!here&&item->room[0])continue;\n'
+            '        if(catmod_profile && !here && (catmod_mode == CM_RELEASE ||\n'
+            '            (catmod_mode == CM_OPTIMIZE && catmod_profile != &catmod_profiles[CM_STRAY] &&\n'
+            '             !strcmp(item->name, CATMOD_FOOD_BOX)))) continue;')
+    replace(planner, '    InterlockedExchange(&plan_cancel,0);',
+            '    if(catmod_profile && catmod_mode == CM_RELEASE) {\n'
+            '        unsigned char boxes[AF_ITEMS] = {0};\n'
+            '        for(int i=0;i<problem.count;++i)\n'
+            '            boxes[i] = !strcmp(plan_items[plan_indices[i]].name,CATMOD_FOOD_BOX);\n'
+            '        search.best = initial;\n'
+            '        int changed = catmod_release_items(&problem,&search,(unsigned)(catmod_profile-catmod_profiles),boxes);\n'
+            '        catmod_skip = changed == 0; plan_ready = changed > 0; return;\n'
             '    }\n'
-            '    af_sort(av,n);af_sort(bv,n);\n'
-            '    for(int i=n-1;i>=0;i--)if(fabs(av[i]-bv[i])>1e-8)return av[i]<bv[i]?1:-1;\n'
-            '    return 0;\n'
-            '}\n'
-            '/* Caps, minimum targets, selected stats, then unselected stats. */')
-    replace(solver, '    n=0;\n    for(int i=0;i<AF_STATS;i++)if((p->targets&p->selected)&(1u<<i)) {\n'
-            '        av[n]=fmax(0,p->minimum[i]-a[i]);bv[n++]=fmax(0,p->minimum[i]-b[i]);\n'
-            '    }\n'
-            '    af_sort(av,n);af_sort(bv,n);\n'
-            '    for(int i=n-1;i>=0;i--)if(fabs(av[i]-bv[i])>1e-8)return av[i]<bv[i]?1:-1;',
-            '    if(p->suppression_target) {\n'
-            '        int i=p->suppression_target-1;\n'
-            '        int left=a[i]>CATMOD_BREED_SUPPRESSION,right=b[i]>CATMOD_BREED_SUPPRESSION;\n'
-            '        if(left!=right)return left?1:-1;\n'
-            '    }\n'
-            '    int cmp=af_compare_targets(p,a,b,p->priority_targets);\n'
-            '    if(cmp)return cmp;\n'
-            '    cmp=af_compare_targets(p,a,b,p->targets&p->selected);\n'
-            '    if(cmp)return cmp;\n'
-            '    for(int i=0;i<AF_STATS;i++)if((p->maximize&(1u<<i))&&fabs(a[i]-b[i])>1e-8)\n'
-            '        return a[i]>b[i]?1:-1;')
-    replace(solver, '#include <stdlib.h>', '#include <stdlib.h>\n#include "five_room_layout.h"')
-    replace(solver, '    n=0;\n    for(int i=0;i<AF_STATS;i++)if(p->selected&(1u<<i)){av[n]=a[i];bv[n++]=b[i];}',
-            '    if(p->target_only)return 0;\n'
-            '    n=0;\n    for(int i=0;i<AF_STATS;i++)if(p->selected&(1u<<i)){av[n]=a[i];bv[n++]=b[i];}')
+            '    catmod_worker_mode = catmod_profile ? catmod_mode : -1;\n'
+            '    if(catmod_worker_mode == CM_TOP_UP && (initial.used != search.best.used ||\n'
+            '        initial.used == problem.count)) { catmod_skip=1; return; }\n'
+            '    InterlockedExchange(&plan_cancel,0);')
+    replace(planner, '    while(search.iterations<3000&&!af_stopped(&search))af_step(&problem,&search);',
+            '    if(catmod_worker_mode != CM_TOP_UP)\n'
+            '        while(search.iterations<3000&&!af_stopped(&search))af_step(&problem,&search);')
+    replace(planner, '    if(!af_stopped(&search))af_fill_utilities(&problem,&search);',
+            '    if(catmod_worker_mode >= 0) catmod_fill_gaps(&problem,&search);\n'
+            '    else if(!af_stopped(&search))af_fill_utilities(&problem,&search);')
+    replace(planner, '    if(!af_valid_problem(&problem)||!af_rebuild(&problem,&initial,search.grid,0)) {',
+            '    catmod_room_settings(&problem, &initial);\n'
+            '    if(!af_valid_problem(&problem)||!af_rebuild(&problem,&initial,search.grid,0)) {')
 
     ui = mod / "ui.h"
     assets = mod / "assets.py"

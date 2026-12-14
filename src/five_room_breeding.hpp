@@ -416,9 +416,9 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
     const auto can_pair = [&](const char* room) {
         const auto& stats = *attributes.at(room);
         const bool available = counts[room] == 0 && capacity.at(room) >= CATMOD_PAIR_OCCUPANCY &&
-            stats.comfort > CATMOD_PAIR_OCCUPANCY && stats.breed_suppression <= CATMOD_BREED_SUPPRESSION;
+            stats.comfort >= CATMOD_COMFORT_FLOOR && stats.breed_suppression <= CATMOD_BREED_SUPPRESSION;
         if (!available) {
-            plan.warnings.push_back("种猫房有固定住猫、容量不足、禁育或入住后的舒适度不为正：" + std::string(room));
+            plan.warnings.push_back("种猫房有固定住猫、容量不足、禁育或舒适度低于保底值 3：" + std::string(room));
         }
         return available;
     };
@@ -461,7 +461,7 @@ inline RoomPlan PlanFiveRooms(const RoomPlanningInput& input, std::span<const Pa
         if (destinations.contains(cat->id) || counts[CATMOD_MUTATION_ROOM] >= CATMOD_PAIR_OCCUPANCY ||
             counts[CATMOD_MUTATION_ROOM] >= capacity.at(CATMOD_MUTATION_ROOM) ||
             attributes.at(CATMOD_MUTATION_ROOM)->mutation <= 0 ||
-            attributes.at(CATMOD_MUTATION_ROOM)->comfort <= counts[CATMOD_MUTATION_ROOM] + 1) continue;
+            attributes.at(CATMOD_MUTATION_ROOM)->comfort <= 0) continue;
         const auto decision = std::ranges::find(input.classification.decisions, cat->id, &classification::CatDecision::cat_id);
         if (cat->life_stage == snapshot::LifeStage::Adult && cat->injured == snapshot::TriState::No &&
             !decision->combat_recommended && !decision->breeding_core && !decision->breeding_reserve &&

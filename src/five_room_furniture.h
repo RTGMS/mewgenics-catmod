@@ -4,11 +4,33 @@ static struct {
     void* scene;
     uint64_t generation;
     unsigned index, applied, missing_suppression;
-    int shortfalls;
+    unsigned shortfalls, step;
+    int original_used;
+    double wash_comfort;
+    int refill_core;
     int active, phase, cancel_after_verify;
     ULONGLONG tick, status_until;
 } catmod_furniture;
 static int catmod_f8_down, catmod_escape_down;
+
+/* 原版读取完当前房和闲置物品后，仅调整本次搜索的属性边界。 */
+static void catmod_room_settings(AFProblem* layout, const AFLayout* initial) {
+    if (!catmod_profile) return;
+    if (catmod_mode == CM_RELEASE) {
+        layout->caps = 0;
+        return;
+    }
+    catmod_suppression_limit(layout, catmod_profile);
+    if (catmod_mode == CM_TOP_UP) {
+        catmod_furniture.original_used = 0;
+        for (int i = 0; i < layout->count; ++i)
+            catmod_furniture.original_used += !!initial->placement[i].used;
+        return;
+    }
+    if (catmod_profile == &catmod_profiles[CM_STRAY]) catmod_storage_goal(layout);
+    if (catmod_profile == &catmod_profiles[CM_CORE] && !catmod_furniture.refill_core)
+        catmod_furniture.refill_core = catmod_share_comfort(layout, initial, catmod_furniture.wash_comfort);
+}
 
 /* 完成或取消后恢复原版逐间优化的数值轴。 */
 static void catmod_furniture_finish(const char* message) {
@@ -30,6 +52,11 @@ static int catmod_furniture_rooms(void) {
         for (unsigned j = 0; j < CATMOD_PROFILE_COUNT; ++j) {
             if (strcmp(name, catmod_profiles[j].room)) continue;
             if (found & (1u << j)) return 0;
+            if (j == CM_WASH) {
+                double stats[AF_STATS];
+                if (!room_stats(ui_state.rooms[i], stats)) return 0;
+                catmod_furniture.wash_comfort = stats[CM_COMFORT];
+            }
             found |= 1u << j;
         }
     }
@@ -50,6 +77,17 @@ static int catmod_house_appeal(const char* exclude, double* total) {
     return isfinite(*total);
 }
 
+/* 以刷新后的实际库存为准，避免调配后遗漏食物箱却提示全部完成。 */
+static int catmod_unused_boxes(void) {
+    unsigned n = 0;
+    void* inventory = NULL;
+    if (!capture(current, &n, &inventory)) return -1;
+    int unused = 0;
+    for (unsigned i = 0; i < n; ++i)
+        if (!current[i].room[0] && !strcmp(current[i].name, CATMOD_FOOD_BOX)) ++unused;
+    return unused;
+}
+
 /* 原生位置复查通过后，记录游戏实际计算的效果。 */
 static int catmod_furniture_verify(void* ui, const CatModFurnitureProfile* profile) {
     if (!undo_ready) return 0;
@@ -61,14 +99,40 @@ static int catmod_furniture_verify(void* ui, const CatModFurnitureProfile* profi
         undo(ui);
         return 0;
     }
+    if (catmod_mode == CM_RELEASE) return 1;
+    catmod_furniture.missing_suppression &= ~CM_BIT(catmod_furniture.index);
     if (profile->prefer_suppression && stats[profile->suppression_axis] <= CATMOD_BREED_SUPPRESSION)
         catmod_furniture.missing_suppression |= 1u << catmod_furniture.index;
-    const unsigned local_targets = catmod_furniture.index == CM_COMBAT
+    const unsigned local_targets = catmod_furniture.index == CM_COMBAT || catmod_furniture.index == CM_STRAY
         ? problem.targets & ~CM_BIT(CM_APPEAL) : problem.targets;
+    catmod_furniture.shortfalls &= ~CM_BIT(catmod_furniture.index);
     for (int i = 0; i < AF_STATS; ++i)
         if (i != profile->suppression_axis && (local_targets & CM_BIT(i)) &&
-            stats[i] + 1e-8 < problem.minimum[i]) catmod_furniture.shortfalls = 1;
+            stats[i] + 1e-8 < problem.minimum[i]) catmod_furniture.shortfalls |= CM_BIT(catmod_furniture.index);
     return 1;
+}
+
+/* 回收和补位都只跑一轮。先让阁楼和右房消化余量，左侧培育房最后补位。 */
+static void catmod_advance_room(void) {
+    /* 箱子优先阁楼，最后才占核心种猫房的空位。 */
+    static const unsigned fill_order[] = {CM_STRAY, CM_COMBAT, CM_MUTATION_ROOM, CM_WASH, CM_CORE};
+    catmod_furniture.phase = 0;
+    if (catmod_mode == CM_OPTIMIZE) {
+        /* A 之后可能再给 B 补一次，补摆不重复计算房间数量。 */
+        if (catmod_furniture.index == catmod_furniture.step) {
+            ++catmod_furniture.applied;
+            if (catmod_furniture.index == CM_WASH && catmod_furniture.refill_core) {
+                catmod_furniture.index = CM_CORE;
+                return;
+            }
+        }
+    }
+    if (++catmod_furniture.step == CATMOD_PROFILE_COUNT && catmod_mode != CM_TOP_UP) {
+        ++catmod_mode;
+        catmod_furniture.step = 0;
+    }
+    const unsigned step = catmod_furniture.step;
+    catmod_furniture.index = catmod_mode == CM_TOP_UP && step < CATMOD_PROFILE_COUNT ? fill_order[step] : step;
 }
 
 /* 处理房间搜索、原生应用和应用后的复查。失败时停在当前房。 */
@@ -88,13 +152,11 @@ static void catmod_furniture_tick(void* ui) {
             catmod_furniture_finish("五房整理已停止：房间摆放复查失败，请查看日志。");
             return;
         }
-        ++catmod_furniture.applied;
         if (catmod_furniture.cancel_after_verify) {
             catmod_furniture_finish("五房整理已取消，当前房间已复查，已完成的房间保留。");
             return;
         }
-        ++catmod_furniture.index;
-        catmod_furniture.phase = 0;
+        catmod_advance_room();
     }
     if (catmod_furniture.index == CATMOD_PROFILE_COUNT) {
         double appeal;
@@ -103,7 +165,11 @@ static void catmod_furniture_tick(void* ui) {
             !catmod_house_appeal(NULL, &appeal) || appeal + 1e-8 < CATMOD_SKIP_STRAY_APPEAL;
         char message[180];
         const unsigned missing = catmod_furniture.missing_suppression;
-        snprintf(message, sizeof(message), "五房家具已整理%s%s。",
+        const int boxes = catmod_unused_boxes();
+        char storage[48] = {0};
+        if (boxes > 0) snprintf(storage, sizeof(storage), "；%d 个食物箱未放置", boxes);
+        if (boxes < 0) snprintf(storage, sizeof(storage), "；食物箱库存未确认");
+        snprintf(message, sizeof(message), "五房家具已整理%s%s%s。", storage,
             missing == CM_BIT(CM_COMBAT) ? "；C 房缺禁育，限单猫" :
             missing == CM_BIT(CM_MUTATION_ROOM) ? "；E 房缺禁育，限单猫" :
             missing ? "；C、E 房缺禁育，各限单猫" : "",
@@ -116,7 +182,7 @@ static void catmod_furniture_tick(void* ui) {
         double minimum[AF_STATS];
         const double maximum[AF_STATS] = {0};
         memcpy(minimum, profile->minima, sizeof(minimum));
-        if (catmod_furniture.index == CM_COMBAT) {
+        if (catmod_mode != CM_RELEASE && catmod_furniture.index == CM_COMBAT) {
             double appeal;
             catmod_profile = NULL;
             if (!catmod_house_appeal(CATMOD_COMBAT_ROOM, &appeal)) {
@@ -126,12 +192,26 @@ static void catmod_furniture_tick(void* ui) {
             minimum[CM_APPEAL] = fmax(0.0, CATMOD_SKIP_STRAY_APPEAL - appeal);
         }
         catmod_profile = profile;
+        /* 原版在预览时读取功能家具开关。F8 临时打开，单间面板沿用玩家设置。 */
+        const int previous_utilities = include_utilities;
+        catmod_skip = 0;
+        include_utilities = 1;
         preview(ui, profile->room, profile->selected, profile->targets, minimum, profile->caps, maximum);
-        if (plan_worker) {
+        include_utilities = previous_utilities;
+        if (catmod_skip) {
+            catmod_advance_room();
+            return;
+        }
+        if (plan_worker || plan_ready) {
             catmod_furniture.phase = 1;
             return;
         }
     } else if (plan_ready && af_within_caps(&problem, search.best.stats)) {
+        if (catmod_mode == CM_TOP_UP && search.best.used == catmod_furniture.original_used) {
+            plan_ready = 0;
+            catmod_advance_room();
+            return;
+        }
         apply_plan(ui);
         if (refresh_pending && undo_ready && !strcmp(ui_status, "Layout applied.")) {
             catmod_furniture.phase = 2;
@@ -168,11 +248,12 @@ static int catmod_furniture_input(int type, void* event, int live) {
                 return 1;
             }
             if (key == 65 && !ui_state.modal && !plan_worker && !refresh_pending) {
+                memset(&catmod_furniture, 0, sizeof(catmod_furniture));
                 if (!catmod_furniture_rooms()) {
-                    catmod_furniture_finish("请先解锁报告需要的五间房。");
+                    catmod_furniture_finish("请确认五间房已解锁且房间属性可读取。");
                     return 1;
                 }
-                memset(&catmod_furniture, 0, sizeof(catmod_furniture));
+                catmod_mode = CM_RELEASE;
                 catmod_furniture.owner = ui_state.owner;
                 catmod_furniture.scene = ui_state.scene;
                 catmod_furniture.generation = ui_state.generation;
@@ -196,8 +277,10 @@ static void catmod_furniture_status(double x, double y, double scale) {
     if (catmod_furniture.cancel_after_verify && catmod_furniture.active) {
         snprintf(message, sizeof(message), "等待当前房间复查后停止");
     } else if (catmod_furniture.active) {
-        snprintf(message, sizeof(message), "正在整理家具 %u／%u · Esc 取消",
-            catmod_furniture.applied, (unsigned)CATMOD_PROFILE_COUNT);
+        const char* action = catmod_mode == CM_RELEASE ? "调配家具" :
+            catmod_mode == CM_TOP_UP ? "补空位" : "整理家具";
+        snprintf(message, sizeof(message), "%s %u／%u · Esc 取消",
+            action, catmod_furniture.step, (unsigned)CATMOD_PROFILE_COUNT);
     } else {
         snprintf(message, sizeof(message), "%s", ui_status);
     }
